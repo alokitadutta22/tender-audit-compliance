@@ -143,7 +143,7 @@ The retrieval pool has 15 candidates after RRF fusion. After Cross-Encoder reran
 
 This is a fair challenge for a prototype. Here is an honest answer:
 
-The system was built and demonstrated for the **procurement evaluation workflow at PSU-style organizations** — specifically modeled after IOCL Haldia Refinery's IT department tender process. In the demo context, **a procurement officer using the tool** would get the same Comparative Statement Matrix in **under 5 minutes** that previously took 2–3 working days of manual review.
+The system was built and demonstrated for the **procurement evaluation workflow at PSU-style organizations** — specifically modeled after IOCL Haldia Refinery's IT department tender process. In the demo context, **a procurement officer using the tool** would get the same Comparative Statement Matrix in **minutes instead of the days** a full tender takes to review by hand.
 
 What actually changed in practice during development:
 

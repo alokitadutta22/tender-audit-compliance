@@ -13,7 +13,7 @@
 > I built **Argus Bid AI** to automate this entire compliance audit using AI.
 >
 > Here is how it works at a high level:
-> - The procurement officer uploads the **Master Tender document** — this is the NIT, the Notice Inviting Tender. The system reads it and extracts all the rules: minimum turnover of 21 crore, at least 5 years of experience, a MAF from the OEM, specific technical specs like 48 ports or Layer-3 switching.
+> - The procurement officer uploads the **Master Tender document** — this is the NIT, the Notice Inviting Tender. The system reads it and extracts all the rules: minimum average annual turnover of 5 crore, at least 3 years of experience, a MAF from the OEM, specific technical specs like 48 ports or Layer-3 switching.
 > - Then the officer uploads each **vendor's bid package** — PDFs of their documents.
 > - The system runs a full compliance audit — checking every rule against every vendor — and produces a ranked scorecard, showing who qualifies, who is disqualified and exactly why, with page-level citations.
 >
@@ -47,7 +47,7 @@
 >
 > *Similarly, a PAN number always looks like ABCDE1234F — 10 characters, a fixed pattern. A regex finds it in 0 milliseconds with 100% accuracy. If I send that to an LLM, it takes 2 seconds, costs API credits, and has a tiny chance of hallucinating.*
 >
-> *But when the question is 'does this vendor have 5 years of relevant experience in government networking projects' — that requires reading, reasoning, and understanding context. That is when the LLM earns its place.*
+> *But when the question is 'does this vendor have 3 years of relevant experience in government networking projects' — that requires reading, reasoning, and understanding context. That is when the LLM earns its place.*
 >
 > *Regex for what is deterministic. LLM for what requires judgment."*
 
@@ -122,7 +122,8 @@ RAW QUERY
 ┌─────────────────────────────────────┐
 │  Step 7: Token-Aware Assembly       │
 │  Pack top chunks into context       │
-│  up to 6,000 token budget           │
+│  up to 6,000 token budget, then a   │
+│  hard cap of 15k chars (16k specs)  │
 └───────────────┬─────────────────────┘
                 │
                 ▼
