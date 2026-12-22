@@ -27,7 +27,7 @@ graph TD
 1. **Text Extraction (Layer 2):** 
    The PDF is passed through a "Waterfall" pipeline. If the PDF has digital text, it uses `pypdf` (fastest). If it has complex tables, it uses `pdfplumber` to reconstruct them as markdown. If it's a scanned image, it runs `Tesseract OCR` or `EasyOCR`. A global thread lock ensures parallel OCR scans do not cause memory crashes.
 2. **Chunking & Indexing:** 
-   The extracted text has page markers injected (e.g. `--- PAGE 5 ---`). It is divided into chunks using a **Parent-Child Chunking Strategy**: small child chunks (300 characters) are indexed in a local `ChromaDB` vector store for exact searching, while their larger parent chunks (1,000 characters) are retrieved to provide context to the LLM.
+   The extracted text has page markers injected (e.g. `--- PAGE 5 ---`). It is divided into chunks using a **Parent-Child Chunking Strategy**: small child chunks (300 characters) are indexed in PostgreSQL with `pgvector` for exact searching, while their larger parent chunks (1,000 characters) are retrieved to provide context to the LLM.
 3. **Hybrid Search & Fusion:** 
    To find matching clauses, the system queries the vector store using both **Semantic (Dense) Search** and **Keyword (BM25) Search** simultaneously, combining rankings via **Reciprocal Rank Fusion (RRF)**.
 4. **Structured Decision (Layer 3):** 

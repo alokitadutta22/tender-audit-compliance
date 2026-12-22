@@ -36,15 +36,15 @@ Each extracted page is tagged with `--- PAGE X ---` markers to preserve page-lev
 Each uploaded file is classified into a document type (PAN Card, GST Registration, MAF, Audited Balance Sheet, etc.) using an LLM call with a structured JSON prompt (`rag_engine.py → classify_all_documents()`). This is done in a **single batched LLM call** for all vendor files simultaneously, with individual per-file fallback if the batch call fails. Classification prevents cross-contamination — a query about MAF only searches MAF-classified documents.
 
 #### Step 4 — Vector Store & Retrieval (Hybrid RAG)
-Documents are ingested into an **in-memory ChromaDB** vector store using a **Parent-Child chunking** strategy:
-- **Child chunks**: 300 characters, embedded with `all-MiniLM-L6-v2` (HuggingFace, runs on CPU) and stored in ChromaDB
-- **Parent chunks**: 1000 characters, kept in an `InMemoryStore` for richer context retrieval
+Documents are ingested into **PostgreSQL with the pgvector extension** using a **Parent-Child chunking** strategy:
+- **Child chunks**: 300 characters, embedded with `all-MiniLM-L6-v2` (HuggingFace, runs on CPU) and stored in the `child_chunks` table
+- **Parent chunks**: 1000 characters, kept in the `parent_chunks` table for richer context retrieval
 
-All embeddings are cached via **SHA-256 hashing** (`CachedEmbeddings` class): `hash = SHA256("model_name:chunk_text")`. If the hash exists in `.embeddings_cache.pkl`, the vector is loaded instantly. API is only called on a cache miss.
+All embeddings are cached via **SHA-256 hashing** (`CachedEmbeddings` class): `hash = SHA256("model_name:chunk_text")`. If the hash exists in the `embedding_cache` table, the saved vector is used. API is only called on a cache miss.
 
 A **BM25 (Okapi BM25)** sparse index is pre-built on all child chunks at ingestion time.
 
-During retrieval, both the dense vector search (ChromaDB cosine similarity) and the sparse BM25 search are run in parallel. Results are merged using **Reciprocal Rank Fusion (RRF)** with constant k=60. The merged pool of ~15 candidates is then re-ranked using a **Cross-Encoder** (`cross-encoder/ms-marco-MiniLM-L-6-v2`) which reads each `[query + chunk]` pair together as a sequence and produces a relevance score.
+During retrieval, both the dense vector search (pgvector cosine distance) and the sparse BM25 search are run in parallel. Results are merged using **Reciprocal Rank Fusion (RRF)** with constant k=60. The merged pool of ~15 candidates is then re-ranked using a **Cross-Encoder** (`cross-encoder/ms-marco-MiniLM-L-6-v2`) which reads each `[query + chunk]` pair together as a sequence and produces a relevance score.
 
 Query enrichment is applied before search:
 - For financial/experience checks → **HyDE** (Hypothetical Document Embeddings): The LLM generates a *hypothetical vendor paragraph* and that is embedded instead of the raw query
@@ -104,9 +104,9 @@ This project does not work with a fixed-size tabular dataset, so "rows" is not t
 
 - **Vendor PDFs per audit run**: Typically 5–15 files per vendor, with 3–10 vendors per tender. So a full audit involves 15–150 uploaded files in one session.
 - **Pages extracted**: Across a real tender evaluation, the system processes 200–800 PDF pages total (after the 4-layer OCR waterfall).
-- **Text chunks stored in ChromaDB (child chunks)**: Approximately 800–3,000 child chunks of 300 characters each per vendor, depending on the volume of their documents. The BM25 index is built on all of these.
+- **Text chunks stored in pgvector (child chunks)**: Approximately 800–3,000 child chunks of 300 characters each per vendor, depending on the volume of their documents. The BM25 index is built on all of these.
 - **Parent chunks in InMemoryStore**: Same count as child chunks, at 1,000 characters each.
-- **Embedding cache entries**: After a full audit run, `.embeddings_cache.pkl` contains several thousand SHA-256 keyed vectors. On subsequent runs with similar documents (e.g., the same vendor re-submitting with one updated file), the vast majority of embeddings are cache hits — zero API calls.
+- **Embedding cache entries**: After a full audit run, the `embedding_cache` table contains several thousand SHA-256 keyed vectors. On subsequent runs with similar documents (e.g., the same vendor re-submitting with one updated file), the vast majority of embeddings are cache hits — zero API calls.
 - **Compliance checks per vendor**: Typically 12–20 (6 PQC checks + 6 mandatory spec checks + 4–8 preferred spec checks + 1 MAF check + document inventory).
 - **Rules extracted from a tender document**: In the mock IOCL NIT included in the codebase, the system extracts 2 PQC rules, 6 mandatory specs, 3 preferred specs, and 5 mandatory documents.
 
@@ -128,8 +128,8 @@ When pytesseract produces output with < 15 alphanumeric characters, < 10% vowel 
 **3. The first 25,000 characters only from the tender document are sent to the LLM for rule extraction.**
 The full tender document can be 60+ pages. The pre-qualification criteria, mandatory documents, and technical specifications almost always appear in the first 10 pages. The remaining content (boilerplate financial terms, payment schedules, penalty clauses) is irrelevant for rule extraction. Sending 60 pages to an LLM wastes context window and increases latency and cost. The first 25,000 characters (~10 pages) are sent; the rest is discarded for this specific step.
 
-**4. ChromaDB is in-memory only — it is not persisted.**
-The vector store is destroyed at the end of every audit session. Persisting it would require a stable disk-based vector store (like Chroma with `persist_directory`) and a session management system. That complexity was intentionally excluded from the prototype. Instead, what is persisted is the *embedding cache* (`.embeddings_cache.pkl`) — so the expensive part (API calls) is cached, and the cheap part (in-memory indexing, which takes < 1 second) is rebuilt fresh each run.
+**4. No approximate (HNSW) index on the vectors.**
+The first version used in-memory ChromaDB, which was rebuilt on every run. Vectors now live in PostgreSQL through pgvector, and an unchanged vendor reuses its saved index. pgvector offers HNSW indexes for fast approximate search, but every query here is limited to one vendor (at most about 3,000 chunks). An exact scan of that many rows took about 3 ms with 384-dimension vectors in a local test, and it never misses a match. HNSW would add an approximation for no useful gain at this size.
 
 **5. Only the top k=3 documents are passed to the LLM after reranking.**
 The retrieval pool has 15 candidates after RRF fusion. After Cross-Encoder reranking, only the top 3 are assembled into context. The rest are dropped. Sending 15 chunks to the LLM would exceed the token budget and dilute attention. The Cross-Encoder's job is to identify the 3 that are *actually relevant*, and trust that those 3 are sufficient. This is a deliberate precision-over-recall tradeoff.
@@ -165,8 +165,8 @@ Quite a few things:
 **1. Replace Streamlit session state with a proper job queue.**
 Right now, all audit state lives in `st.session_state` — a per-browser-tab dictionary. Two users uploading simultaneously would corrupt each other's session. In a production version, every audit run would be a **UUID-namespaced job** submitted to a **Celery worker queue** backed by **Redis**. The Streamlit (or React) frontend would poll for job status. The audit engine is already stateless — it takes inputs, returns outputs. The infrastructure around it needs hardening.
 
-**2. Use a persistent vector store with proper namespacing.**
-ChromaDB in-memory is rebuilt from scratch every session. For a production system handling hundreds of audits, a persistent Chroma instance (or a managed vector DB like Pinecone or Weaviate) with vendor-namespaced collections would eliminate re-embedding entirely, not just reduce API calls via cache.
+**2. Add user accounts, with one workspace per user.**
+PostgreSQL already stores tenders, vendors, results and vectors, and every table hangs off a `workspaces` row. But the app has no login, so everyone shares the workspace called `default`. Giving each user or each tender its own workspace key would separate their data without changing the table design.
 
 **3. Implement a proper cross-encoder fine-tuned on procurement documents.**
 The Cross-Encoder used (`cross-encoder/ms-marco-MiniLM-L-6-v2`) is trained on MS MARCO — a web search dataset. It has never seen the phrase "hot-swappable PSU" or "GeM consignee receipt." A fine-tuned cross-encoder on Indian government procurement text would have significantly better reranking accuracy for this domain.

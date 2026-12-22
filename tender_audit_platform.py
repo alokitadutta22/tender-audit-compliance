@@ -11,8 +11,8 @@
 from __future__ import annotations
 
 import html
+import logging
 import os
-import pickle
 import re
 import time
 import urllib.parse
@@ -21,6 +21,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
 import streamlit.components.v1 as components
+
+# PostgreSQL storage. Not reloaded like the modules below, because it holds the connection pool.
+import database
 
 # Import core audit engine logic and models with forced reload to clear Streamlit's cache
 import importlib
@@ -86,8 +89,6 @@ from ui_styles import (
 # ===========================================================================
 # SECTION 9 — STREAMLIT APPLICATION STATE & CACHING
 # ===========================================================================
-CACHE_FILE = ".sentinel_cache.pkl"
-
 def serialize_results(results: Optional[List[Any]]) -> Optional[List[Dict[str, Any]]]:
     if results is None:
         return None
@@ -250,10 +251,13 @@ def deserialize_audit_cache(serialized: Dict[str, Dict[str, Any]]) -> Dict[str, 
     return cache
 
 
-def save_state_to_disk() -> None:
+def save_state() -> None:
+    """Saves the workspace to PostgreSQL. Without a database, work lasts for the browser session only."""
+    if not database.is_configured():
+        return
     ss = st.session_state
     try:
-        data = {
+        database.save_workspace({
             "bid_text": ss.get("bid_text", ""),
             "bid_source": ss.get("bid_source", ""),
             "bid_file_id": ss.get("bid_file_id", ""),
@@ -272,57 +276,37 @@ def save_state_to_disk() -> None:
             "bid_paths": ss.get("bid_paths", {}),
             "pipeline_stage": ss.get("pipeline_stage", "upload"),
             "bid_confirmed": ss.get("bid_confirmed", False),
-        }
-        tmp_file = CACHE_FILE + ".tmp"
-        with open(tmp_file, "wb") as f:
-            pickle.dump(data, f)
-        os.replace(tmp_file, CACHE_FILE)
+        })
     except Exception as e:
-        import traceback
-        err_str = traceback.format_exc()
-        with open("error_log.txt", "w") as f:
-            f.write(err_str)
-        st.error(f"Cache Save Error: {err_str}")
+        logging.exception("Saving to PostgreSQL failed")
+        st.error(f"Could not save to the database: {e}")
 
-def load_state_from_disk() -> bool:
+
+def load_state() -> bool:
+    """Restores the last saved workspace. Returns False if there is nothing to restore."""
+    if not database.is_configured():
+        return False
     ss = st.session_state
-    if not os.path.exists(CACHE_FILE):
-        return False
     try:
-        with open(CACHE_FILE, "rb") as f:
-            data = pickle.load(f)
-        ss.bid_text = data.get("bid_text", "")
-        ss.bid_source = data.get("bid_source", "")
-        ss.bid_file_id = data.get("bid_file_id", "")
-        ss.bid_files = data.get("bid_files", {})
-        ss.vendor_files = data.get("vendor_files", {})
-        ss.vendor_errors = data.get("vendor_errors", {})
-        ss.bid = data.get("bid")
-        ss.results = deserialize_results(data.get("results"))
-        ss.xai = data.get("xai", [])
-        ss.narrative = data.get("narrative", None)
-        ss.processed = data.get("processed", False)
-        ss.audit_cache = deserialize_audit_cache(data.get("audit_cache", {}))
-        ss.last_bid_hash = data.get("last_bid_hash", "")
-        ss.vendor_mtime = data.get("vendor_mtime", {})
-        ss.vendor_paths = data.get("vendor_paths", {})
-        ss.bid_paths = data.get("bid_paths", {})
-        ss.pipeline_stage = data.get("pipeline_stage", "upload")
-        ss.bid_confirmed = data.get("bid_confirmed", False)
-        return True
-    except EOFError:
-        if os.path.exists(CACHE_FILE):
-            os.remove(CACHE_FILE)
-        return False
+        data = database.load_workspace()
     except Exception as e:
-        import traceback
-        st.error(f"Cache Load Error: {traceback.format_exc()}")
+        logging.exception("Loading from PostgreSQL failed")
+        st.error(f"Could not load from the database: {e}")
         return False
+    if data is None:
+        return False
+
+    data["results"] = deserialize_results(data["results"])
+    data["audit_cache"] = deserialize_audit_cache(data["audit_cache"])
+    for key, value in data.items():
+        ss[key] = value
+    return True
+
 
 def init_state() -> None:
     ss = st.session_state
     if "bid_text" not in ss:
-        if not load_state_from_disk():
+        if not load_state():
             ss.setdefault("bid_text", "")
             ss.setdefault("bid_source", "")
             ss.setdefault("bid_file_id", "")
@@ -461,7 +445,7 @@ def load_demo() -> None:
     ss.bid_confirmed = False
     ss.pipeline_stage = "rules_review"
     ss.bid_uploader_key += 1
-    save_state_to_disk()
+    save_state()
 
 
 def reset_all() -> None:
@@ -469,11 +453,12 @@ def reset_all() -> None:
               "results", "bid", "xai", "narrative", "processed", "bid_uploader_key", "audit_cache", "last_bid_hash",
               "vendor_mtime", "vendor_paths", "bid_paths", "pipeline_stage", "bid_confirmed"]:
         st.session_state.pop(k, None)
-    if os.path.exists(CACHE_FILE):
+    if database.is_configured():
         try:
-            os.remove(CACHE_FILE)
-        except OSError:
-            pass
+            database.delete_workspace()
+        except Exception as e:
+            logging.exception("Deleting from PostgreSQL failed")
+            st.error(f"Could not clear the database: {e}")
     import shutil
     if os.path.exists(".sentinel_cache_files"):
         try:
@@ -510,6 +495,10 @@ def run_audit(api_key: str, model: str) -> None:
     mode = ss.get("engine_mode", "Deterministic Base Engine (Zero-AI / Fast)")
     engine = None
     
+    if mode != "Deterministic Base Engine (Zero-AI / Fast)" and HAS_RAG_ENGINE and not database.is_configured():
+        st.error("❌ The RAG modes need PostgreSQL with pgvector. Set DATABASE_URL (see the README), or switch to the Deterministic Base Engine.")
+        return
+
     # Dynamic self-healing fallback wrapper
     try:
         if mode == "Deterministic Base Engine (Zero-AI / Fast)":
@@ -600,7 +589,6 @@ def run_audit(api_key: str, model: str) -> None:
         st.warning(f"⚠️ Failed to initialize {mode}: {init_err}. Automatically falling back to Deterministic Base Engine (Zero-AI / Fast)...")
         engine = audit_engine.AuditEngine()
         mode = "Deterministic Base Engine (Zero-AI / Fast)"
-        ss.engine_mode = "Deterministic Base Engine (Zero-AI / Fast)"
 
     if not engine:
         engine = audit_engine.AuditEngine()
@@ -620,7 +608,7 @@ def run_audit(api_key: str, model: str) -> None:
     # Pause here and send user to rules review page before vendor analysis
     if not ss.get("bid_confirmed", False):
         ss.pipeline_stage = "rules_review"
-        save_state_to_disk()
+        save_state()
         st.rerun()
         return
 
@@ -698,7 +686,7 @@ def run_audit(api_key: str, model: str) -> None:
 
     ss.results = results
     ss.processed = True
-    save_state_to_disk()
+    save_state()
 
 
 # ---------------------------------------------------------------------------
@@ -1060,7 +1048,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                 ss.vendor_errors = {k: {f: None for f in v} for k, v in ss.vendor_files.items()}
                 ss.results = None
                 ss.processed = False
-                save_state_to_disk()
+                save_state()
                 st.rerun()
 
         st.divider()
@@ -1151,7 +1139,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             ss.xai = []
                             ss.narrative = None
                             ss.audit_cache = {}
-                            save_state_to_disk()
+                            save_state()
                             st.rerun()
 
         st.markdown("""<style>
@@ -1245,7 +1233,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             ss.narrative = None
                             ss.audit_cache = {}
                             ss.bid_uploader_key += 1
-                            save_state_to_disk()
+                            save_state()
                             st.rerun()
 
         st.divider()
@@ -1468,7 +1456,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             progress_bar.empty()
                             
                         ss.processed = False
-                        save_state_to_disk()
+                        save_state()
                         st.rerun()
 
         if ss.vendor_files:
@@ -1493,7 +1481,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             ss.vendor_files.pop(name, None)
                             ss.vendor_errors.pop(name, None)
                             ss.processed = False
-                            save_state_to_disk()
+                            save_state()
                             st.rerun()
                 st.markdown("""<style>
                 .element-container:has(.view-ven-marker) + .element-container button,
@@ -1550,7 +1538,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             pass
                             
             ss.processed = False
-            save_state_to_disk()
+            save_state()
             st.rerun()
 
         st.divider()
@@ -1606,6 +1594,8 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
             key="engine_mode",
             help="Choose between the fast Zero-AI deterministic engine, local Ollama, Cloud Groq, or Cloud Gemini."
         )
+        if not database.is_configured():
+            st.caption("⚠️ No database connected. Audits are kept for this browser session only, and the RAG modes are unavailable.")
         if engine_mode == "Local Llama RAG (Ollama)":
             st.text_input(
                 "Ollama API Endpoint",
@@ -3293,7 +3283,7 @@ def render_rules_review_page() -> None:
         from audit_engine import AuditEngine
         engine = AuditEngine()
         ss.bid = engine.parse_master_bid(ss.get("bid_text", ""))
-        save_state_to_disk()
+        save_state()
 
     bid = ss.get("bid", {})
     if not bid:
@@ -3738,7 +3728,7 @@ def render_rules_review_page() -> None:
             for k in ["rr_pqc_init", "rr_docs_init", "rr_mspecs_init", "rr_pspecs_init",
                       "rr_pqc", "rr_docs", "rr_mspecs", "rr_pspecs"]:
                 ss.pop(k, None)
-            save_state_to_disk()
+            save_state()
             st.rerun()
 
     with col_confirm:
@@ -3754,7 +3744,7 @@ def render_rules_review_page() -> None:
             # clear init flags
             for k in ["rr_pqc_init", "rr_docs_init", "rr_mspecs_init", "rr_pspecs_init"]:
                 ss.pop(k, None)
-            save_state_to_disk()
+            save_state()
             st.rerun()
 
 
@@ -3998,7 +3988,7 @@ def main() -> None:
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
         if st.button("🛡️ Rules Console", use_container_width=True, help="Open the interactive AI Tender Rules Understanding Console"):
             ss.pipeline_stage = "rules_review"
-            save_state_to_disk()
+            save_state()
             st.rerun()
     with c3:
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)

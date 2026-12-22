@@ -29,7 +29,7 @@
 |---|---|---|
 | **Frontend / App** | Streamlit | Fastest way to build an interactive data dashboard in pure Python. No HTML/JS needed. |
 | **Document Parsing** | pdfplumber, pypdf, Tesseract, EasyOCR | Government documents are mixed — some are digitally generated PDFs, some are scanned images. Needed a 4-layer waterfall stack to handle both. |
-| **Vector Store** | ChromaDB | Lightweight, runs fully in-memory, no external server needed. Perfect for a single-session audit run. |
+| **Database & Vector Store** | PostgreSQL + pgvector | One database holds tenders, vendors, results and vectors, so saves are transactional and data survives a restart. The trade-off is running a database server. |
 | **Embeddings** | HuggingFace `all-MiniLM-L6-v2` / Gemini Embeddings | HuggingFace runs locally on CPU at zero API cost. Gemini is the cloud upgrade for higher quality. |
 | **LLM** | Groq (Llama 3.1), Gemini, Ollama | Groq is very fast for short structured queries. Gemini for long complex reasoning. Ollama for fully offline deployments. |
 | **Retrieval** | LangChain + BM25 (rank-bm25) | LangChain manages the retrieval pipeline. BM25 gives keyword/sparse search that vectors miss for exact terms like PAN numbers or Tender IDs. |
@@ -88,7 +88,7 @@ RAW QUERY
                 │
                 ▼
 ┌─────────────────────────────────────────────────────┐
-│  Step 3: DUAL SEARCH on pre-built Chroma vector DB  │
+│  Step 3: DUAL SEARCH (pgvector + BM25)              │
 │                                                     │
 │  Dense: query_vector ↔ chunk_vectors (cosine sim)   │
 │  Sparse: tokenize(search_query) → BM25 scores       │
@@ -159,7 +159,7 @@ e.g., "balance_sheet.pdf", "maf_letter.pdf"
                 ▼
 ┌─────────────────────────────────────────────────┐
 │  Step 4: Parent-Child Splitting                 │
-│  Parent size = 1000 chars (Stored in RAM)       │
+│  Parent size = 1000 chars (Stored DB)           │
 │  Child size = 300 chars (Embedded + Stored DB)  │
 └───────────────┬─────────────────────────────────┘
                 │
@@ -173,8 +173,8 @@ e.g., "balance_sheet.pdf", "maf_letter.pdf"
                 │
                 ▼
 ┌─────────────────────────────────────────────────┐
-│  Step 6: ChromaDB Storage                       │
-│  One collection per vendor for strict isolation │
+│  Step 6: PostgreSQL + pgvector Storage          │
+│  One index per vendor for strict isolation      │
 └───────────────┬─────────────────────────────────┘
                 │
                 ▼
@@ -190,13 +190,13 @@ e.g., "balance_sheet.pdf", "maf_letter.pdf"
 
 ### ❓ Q4: "If 10 procurement officers used this simultaneously, what would break?"
 📝 **Script:**
-> *"Almost everything, honestly — and I'll be upfront about it. The current architecture is single-user. All state is stored in Streamlit's session state — which is per-browser-tab. But the underlying Python process is shared. If two users upload files simultaneously, they would be writing to the same cache files and could corrupt each other's session.
+> *"Almost everything, honestly — and I'll be upfront about it. The current architecture is single-user. All state is stored in Streamlit's session state — which is per-browser-tab. But the underlying Python process is shared. If two users upload files simultaneously, they share one database workspace, so the last save wins and one user could overwrite the other's tender. PostgreSQL keeps each save complete, but it does not separate the users.
 >
-> The correct production architecture would be: FastAPI backend with a Redis job queue, Celery workers handling one audit job per worker, each user gets a UUID-namespaced audit job, results stored in PostgreSQL, and the Streamlit frontend becomes a status-polling dashboard. The audit engine itself is stateless, so it is horizontally scalable; it is the infrastructure around it that needs hardening."*
+> The correct production architecture would be: FastAPI backend with a Redis job queue, Celery workers handling one audit job per worker, each user gets a UUID-namespaced audit job, results stored in that user's own PostgreSQL workspace, and the Streamlit frontend becomes a status-polling dashboard. The audit engine itself is stateless, so it is horizontally scalable; it is the infrastructure around it that needs hardening."*
 
-### ❓ Q5: "ChromaDB stores vectors in memory. What happens if the system crashes mid-audit?"
+### ❓ Q5: "Why PostgreSQL with pgvector? What happens if the system crashes mid-audit?"
 📝 **Script:**
-> *"This is a genuine architectural weakness of the current prototype. The Chroma vector collection is in-memory and deleted at the end of the run. However, we mitigate this by persisting the raw parsed document text in `.sentinel_cache.pkl` and the computed embeddings in `.embeddings_cache.pkl`. On a restart, the vector DB can be rebuilt almost instantly without calling the API again. In production, we would use a persistent vector store service."*
+> *"My first version kept vectors in in-memory ChromaDB and saved everything else to pickle files, so a restart lost the vectors. I moved it all to PostgreSQL with pgvector. The tender, the vendors, the results and the vectors are now in one database, linked by foreign keys, so removing a vendor also removes its embeddings. Each save is one transaction, so a crash leaves the previous complete state. If the app crashes mid-audit, the documents and any finished vector indexes are still there. The verdicts from that unfinished run are saved only at the end, so the audit is run again, but unchanged vendors reuse their saved vectors."*
 
 ---
 
@@ -224,55 +224,42 @@ def reciprocal_rank_fusion(vector_results, bm25_results, k=60):
 
 ### 2. Embedding Cache with SHA-256 Hashing
 ```python
-import hashlib, pickle, os
+import hashlib
 
 class CachedEmbeddings:
-    def __init__(self, model, cache_file=".embeddings_cache.pkl"):
+    def __init__(self, model):
         self.model = model
-        self.cache_file = cache_file
-        self.cache = pickle.load(open(cache_file,"rb")) \
-                     if os.path.exists(cache_file) else {}
 
     def _hash(self, text):
         key = f"{self.model.__class__.__name__}:{text}"
         return hashlib.sha256(key.encode()).hexdigest()
 
     def embed_documents(self, texts):
-        results = []
-        to_embed = []
-        indices = []
+        hashes = [self._hash(t) for t in texts]
 
-        for i, text in enumerate(texts):
-            h = self._hash(text)
-            if h in self.cache:
-                results.append(self.cache[h])
-            else:
-                results.append(None)
-                to_embed.append(text)
-                indices.append(i)
+        # SELECT key, embedding FROM embedding_cache WHERE key = ANY(hashes)
+        cached = database.get_cached_embeddings(hashes)
+        missing = {h: t for h, t in zip(hashes, texts) if h not in cached}
 
-        if to_embed:
-            new_vectors = self.model.embed_documents(to_embed)
-            for i, vec in zip(indices, new_vectors):
-                h = self._hash(texts[i])
-                self.cache[h] = vec
-                results[i] = vec
-            pickle.dump(self.cache, open(self.cache_file,"wb"))
+        if missing:
+            vectors = self.model.embed_documents(list(missing.values()))
+            new = dict(zip(missing, vectors))
+            database.cache_embeddings(new)   # INSERT ... ON CONFLICT DO NOTHING
+            cached.update(new)
 
-        return results
+        return [cached[h] for h in hashes]
 ```
 
 ### 3. Parent-Child Chunking Resolution
 ```python
-# ChromaDB yields child chunks
+# pgvector yields child chunks
 child_docs = vector_store.similarity_search(query, k=5)
 
 # Extract doc_ids representing parents
-doc_ids = [d.metadata.get("doc_id") for d in child_docs if d.metadata.get("doc_id")]
+doc_ids = [d.metadata["doc_id"] for d in child_docs]
 
-# Fetch parents from store
-parent_docs = docstore.mget(doc_ids)
-parent_map = {doc_id: p.page_content for doc_id, p in zip(doc_ids, parent_docs) if p}
+# Fetch parents from the parent_chunks table: {id: text}
+parent_map = vector_store.get_parents(doc_ids)
 
 # Swap child content for parent content
 for child in child_docs:
