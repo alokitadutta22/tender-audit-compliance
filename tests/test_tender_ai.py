@@ -1,7 +1,9 @@
 """Checks for the audit without built-in rules. A stand-in for the model answers, so no key or network is needed."""
 
+import io
 import json
 import re
+import shutil
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -12,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import ai_client
+import audit_engine
 import run_log
 import tender_ai
 from ai_client import AIClient, AIError, AnswerCutOff
@@ -269,3 +272,22 @@ def test_same_specification_for_two_items_stays_two_rules():
     rules = engine._merge([{**row, "line": 4, "group": "Pump A"}, {**row, "line": 9, "group": "Pump B"}, {**row, "line": 9}], [])
     names = [r["name"] for r in tender_ai.bid_from_rules(rules, "", [], "", "")["rules"]]
     assert names == ["Warranty (Pump A)", "Warranty (Pump B)"]
+
+
+@pytest.mark.skipif(not audit_engine.HAS_PYTESSERACT or not shutil.which("tesseract"), reason="needs Tesseract")
+def test_small_coloured_card_on_a_large_page_is_read():
+    from PIL import Image, ImageDraw, ImageFont
+    page = Image.new("RGB", (2480, 3508), "white")
+    draw = ImageDraw.Draw(page)
+    draw.rectangle((900, 1000, 1700, 1500), fill=(150, 200, 215))
+    for y in range(1000, 1500, 14):  # the security pattern of a card
+        draw.line((900, y, 1700, y + 60), fill=(120, 175, 200), width=3)
+    font = ImageFont.load_default(size=34)
+    for i, line in enumerate(("INCOME TAX DEPARTMENT", "SAMPLE TRADERS LIMITED", "Permanent Account Number", "ABCDE1234F")):
+        draw.text((940, 1060 + i * 100), line, fill=(20, 20, 20), font=font)
+    out = io.BytesIO()
+    page.save(out, "PDF", resolution=300)
+    stats = {}
+    text, _ = audit_engine.extract_text_from_pdf_bytes(out.getvalue(), stats=stats)
+    assert "SAMPLE TRADERS" in text and "ABCDE1234F" in text
+    assert stats["ocr"][0]["sure"] > 0.5

@@ -69,6 +69,7 @@ def file_rows(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         rows.append({
             "Belongs to": e["owner"], "File": e["name"], "Read with": e.get("reader", ""), "Pages": e.get("pages", 0),
             "Scanned pages": len(scanned), "OCR could read": sum(1 for p in scanned if p["chars"]),
+            "Check by eye": ", ".join(str(p["page"]) for p in scanned if not p["chars"] or p.get("sure", 1) < 0.5),
             "OCR engine": ", ".join(sorted({p["engine"] for p in scanned})),
             "OCR seconds": round(ocr_seconds(e), 1), "Total seconds": round(e["seconds"], 1),
             "Characters": e.get("chars", 0), "Problem": e.get("error") or "",

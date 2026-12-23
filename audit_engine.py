@@ -406,6 +406,124 @@ def _is_blank(image) -> bool:
     return dark < 0.0004 * grey.width * grey.height
 
 
+def _ink_blocks(mask, gap: int, left: int = 0, top: int = 0, depth: int = 0) -> List[Tuple[int, int, int, int]]:
+    """Splits a page into the separate things on it, such as a card and a stamp, at empty bands wider than gap."""
+    import numpy as np
+    rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    if not len(rows):
+        return []
+    mask = mask[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+    left, top = left + int(cols[0]), top + int(rows[0])
+    if depth < 6:
+        for used, across in ((mask.any(axis=1), False), (mask.any(axis=0), True)):
+            filled = np.flatnonzero(used)
+            gaps = np.flatnonzero(np.diff(filled) > gap)
+            if len(gaps):
+                cut = int(filled[gaps[0]]) + 1
+                if across:
+                    return (_ink_blocks(mask[:, :cut], gap, left, top, depth + 1)
+                            + _ink_blocks(mask[:, cut:], gap, left + cut, top, depth + 1))
+                return (_ink_blocks(mask[:cut], gap, left, top, depth + 1)
+                        + _ink_blocks(mask[cut:], gap, left, top + cut, depth + 1))
+    return [(left, top, left + mask.shape[1], top + mask.shape[0])]
+
+
+def _even_background(image, even: bool = True):
+    """Turns a colour picture into dark print on white. Black ink is dark in every colour channel, card patterns are not."""
+    import numpy as np
+    from PIL import Image, ImageChops, ImageFilter
+    red, green, blue = image.split()
+    light = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    if not even:
+        return light
+    small = light.resize((max(1, light.width // 8), max(1, light.height // 8)), Image.BOX)
+    background = small.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(6)).resize(light.size)
+    flat = np.asarray(light, dtype="float32") / np.maximum(np.asarray(background, dtype="float32"), 1) * 255
+    return Image.fromarray(flat.clip(0, 255).astype("uint8"))
+
+
+def _sure_letters(words: List[str], confidences: List[Any]) -> int:
+    """How many letters and digits are in words of four or more that Tesseract is confident about."""
+    counts = [sum(c.isalnum() for c in w) for w in words]
+    return sum(n for n, confidence in zip(counts, confidences) if n >= 4 and float(confidence) >= 60)
+
+
+def _sure_share(sure: int, text: str) -> float:
+    return sure / max(1, sum(sum(c.isalnum() for c in w) for w in text.split() if sum(c.isalnum() for c in w) >= 4))
+
+
+def _sure_text(image, config: str) -> Tuple[str, int]:
+    """OCR text without the words that Tesseract is unsure of, and how many letters are in the words it is sure of."""
+    import pytesseract
+    data = pytesseract.image_to_data(image, config=config, timeout=60, output_type=pytesseract.Output.DICT)
+    lines: Dict[Tuple[int, int, int], List[str]] = {}
+    for i, word in enumerate(data["text"]):
+        if word.strip() and float(data["conf"][i]) >= 30:
+            lines.setdefault((data["block_num"][i], data["par_num"][i], data["line_num"][i]), []).append(word)
+    return "\n".join(" ".join(words) for words in lines.values()), _sure_letters(data["text"], data["conf"])
+
+
+def _ocr_with_confidence(image) -> Tuple[str, int]:
+    """The page as Tesseract reads it, and how many letters are in the words it is sure of."""
+    import csv
+    import pytesseract
+    text, table = pytesseract.run_and_get_multiple_output(image, extensions=["txt", "tsv"], timeout=120)
+    rows = list(csv.DictReader(io.StringIO(table), delimiter="\t", quoting=csv.QUOTE_NONE))
+    return text, _sure_letters([row.get("text") or "" for row in rows], [row.get("conf") or -1 for row in rows])
+
+
+HARD_TO_READ = 0.5  # with a smaller share of sure words, a page is tried again and listed for a person to check
+MIN_SURE_SHARE = 0.3
+
+
+def read_cards_on_page(page) -> Tuple[str, int]:
+    """Second try for a page that OCR could not read well as a whole: a small card or cheque on a large page, coloured
+    paper, a card scanned sideways, or a list of serial numbers. Each thing on the page is cut out and enlarged.
+    Returns the text, and how many letters are in the words that Tesseract is sure of."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    longest = max(float(page.width), float(page.height)) / 72  # inches
+    with _PDFIUM_LOCK:
+        image = page.to_image(resolution=int(min(300, 10000 / longest))).original.convert("RGB")
+    step = max(1, max(image.size) // 400)
+    small = image.convert("L").resize((max(1, image.width // step), max(1, image.height // step)), Image.BOX)
+    grey = np.asarray(small)
+    blocks = _ink_blocks(grey < np.median(grey) - 30, gap=8)
+    blocks = [b for b in blocks if b[2] - b[0] >= 25 and b[3] - b[1] >= 15]
+    blocks.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    found, started = [], time.time()
+    for block in blocks[:3]:
+        cut = image.crop(tuple(v * step for v in block))
+        # Which size reads best differs from card to card, so the result with the most sure words is kept.
+        longest_side = max(block[2] - block[0], block[3] - block[1])
+        best, turns = ("", 0), (0, 270, 90)
+        for size in (1300, 1600, 2000) if longest_side < 300 else (3000,):
+            scale = size / max(cut.size)
+            sized = (max(1, int(cut.width * scale)), max(1, int(cut.height * scale)))
+            # The blur is for photocopies, where a grey card is printed as a pattern of small dots.
+            if time.time() - started > 15:
+                break
+            for even, blur in ((True, 0), (False, 0), (True, 2)) if longest_side < 300 else ((True, 0),):
+                ready = cut.filter(ImageFilter.GaussianBlur(blur)) if blur else cut
+                ready = _even_background(ready.resize(sized, Image.LANCZOS), even)
+                tries = []
+                for turn in turns:
+                    tries.append((*_sure_text(ready.rotate(turn, expand=True, fillcolor=255), "--psm 11"), turn))
+                    if tries[-1][1] >= 30:
+                        break
+                text, sure, turn = max(tries, key=lambda t: t[1])
+                if sure > best[1]:
+                    best = (text, sure)
+                if sure >= 20:
+                    turns = (turn,)
+            if best[1] >= 80:
+                break
+        letters = sum(c.isalnum() for c in best[0])
+        if best[1] >= 15 and best[1] >= MIN_SURE_SHARE * letters:  # the rest is noise that looks like letters
+            found.append(best)
+    return "\n".join(text for text, _ in found), sum(sure for _, sure in found)
+
+
 def perform_ocr_on_page(page, entry: Optional[Dict[str, Any]] = None) -> str:
     """Attempts to run OCR on a pdfplumber page using pytesseract or easyocr. entry records which one read it."""
     entry = {} if entry is None else entry
@@ -429,11 +547,11 @@ def perform_ocr_on_page(page, entry: Optional[Dict[str, Any]] = None) -> str:
 
         # 1. Try pytesseract first
         if HAS_PYTESSERACT:
+            first, first_sure = "", 0
             try:
-                import pytesseract
                 entry["engine"] = "Tesseract"
                 write_engine_log(f"[OCR] Trying pytesseract on Page {page_num}...")
-                text = pytesseract.image_to_string(pil_img, timeout=120)
+                text, sure = _ocr_with_confidence(pil_img)
                 clean_text = text.strip()
                 alnum_count = sum(1 for c in clean_text if c.isalnum())
                 
@@ -452,17 +570,33 @@ def perform_ocr_on_page(page, entry: Optional[Dict[str, Any]] = None) -> str:
                 is_valid = (alnum_count >= 15 and has_vowels and has_common)
                 
                 if is_valid:
+                    first, first_sure = clean_text, sure
+                    entry["sure"] = _sure_share(sure, clean_text)
+                if is_valid and entry["sure"] >= HARD_TO_READ:
                     write_engine_log(f"[OCR] pytesseract succeeded on Page {page_num} (extracted {alnum_count} alphanumeric chars).")
                     return clean_text
+                elif is_valid:
+                    write_engine_log(f"[OCR] Page {page_num} is hard to read. Trying again with the parts enlarged...")
                 else:
                     reasons = []
                     if alnum_count < 15: reasons.append(f"low chars ({alnum_count})")
                     if not has_vowels: reasons.append("no/low vowels")
                     if not has_common: reasons.append("no common English/tender words")
-                    write_engine_log(f"[OCR] pytesseract returned low quality/garbage output ({', '.join(reasons)}). Falling back to EasyOCR...")
+                    write_engine_log(f"[OCR] pytesseract returned low quality/garbage output ({', '.join(reasons)}). Trying again with the parts enlarged...")
             except Exception as e:
                 write_engine_log(f"[OCR] pytesseract failed on Page {page_num}: {e}")
                 logging.warning(f"pytesseract OCR failed: {e}")
+            try:
+                text, sure = read_cards_on_page(page)
+                if text and sure > first_sure:
+                    entry["sure"] = _sure_share(sure, text)
+                    entry["engine"] = "Tesseract (enlarged)"
+                    write_engine_log(f"[OCR] Page {page_num} was read after cutting out and enlarging what is on it.")
+                    return text
+            except Exception as e:
+                write_engine_log(f"[OCR] Second try failed on Page {page_num}: {e}")
+            if first:
+                return first
                 
         # 2. Try easyocr next
         if HAS_EASYOCR:

@@ -322,7 +322,9 @@ Choose an AI mode (Ollama, Groq or Gemini) and leave **Where the rules come from
 3. **The AI checks each vendor** against that list. Code accepts an answer only if it points to the vendor's own words. A signed copy of the tender proves nothing.
 4. **Only a rule ticked "Rejects the bid" can disqualify**, and never because of a page that could not be read. Everything else that is not met is flagged for a person.
 
-The **Run Log** at the bottom of the page shows how each file was read, how many scanned pages OCR could read and how long it took, and every AI request with its model, time, tokens and errors. It holds no document text and no keys.
+The **Run Log** at the bottom of the page shows how each file was read, how many scanned pages OCR could read and how long it took, and every AI request with its model, time, tokens and errors. It holds no document text and no keys. "Check by eye" lists the scanned pages that OCR could not read, or was mostly unsure of.
+
+A page that OCR reads badly as a whole gets a second try: each thing on it, such as a PAN card or a cheque, is cut out, cleaned of its background pattern, turned upright if needed and enlarged.
 
 **Local model:** install [Ollama](https://ollama.com), run `ollama pull llama3.1:8b`, and choose *Local Llama RAG (Ollama)*. The list shows the models you have installed. Nothing leaves your computer in this mode. In the cloud modes, PAN, GST, phone, email and account numbers are hidden before a page is sent.
 
