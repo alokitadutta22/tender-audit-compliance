@@ -158,8 +158,7 @@ class GeminiEmbeddings(Embeddings):
                 url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:batchEmbedContents"
             else:
                 headers["x-goog-api-key"] = self.api_key
-                encoded_key = urllib.parse.quote(self.api_key)
-                url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:batchEmbedContents?key={encoded_key}"
+                url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:batchEmbedContents"
             
             try:
                 req = urllib.request.Request(
@@ -198,8 +197,7 @@ class GeminiEmbeddings(Embeddings):
             url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:embedContent"
         else:
             headers["x-goog-api-key"] = self.api_key
-            encoded_key = urllib.parse.quote(self.api_key)
-            url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:embedContent?key={encoded_key}"
+            url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:embedContent"
             
         body = {
             "model": f"models/{self.model_name}",
@@ -247,16 +245,18 @@ class GeminiChatModel(SimpleChatModel):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
         else:
             headers["x-goog-api-key"] = self.api_key
-            encoded_key = urllib.parse.quote(self.api_key)
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent?key={encoded_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
             
         body = {
             "contents": contents,
             "generationConfig": {
                 "temperature": 0.0,
-                "maxOutputTokens": 4096
+                "maxOutputTokens": 8192  # includes the model's hidden reasoning
             }
         }
+        # Without this, answers are now and then not valid JSON and the check is lost.
+        if any("JSON object" in m.content for m in messages):
+            body["generationConfig"]["responseMimeType"] = "application/json"
         if system_instruction:
             body["systemInstruction"] = {
                 "parts": [{"text": system_instruction}]
@@ -281,9 +281,9 @@ class GeminiChatModel(SimpleChatModel):
                     return text
             except urllib.error.HTTPError as http_err:
                 status_code = http_err.code
-                if status_code == 429 and attempt < max_retries - 1:
+                if status_code in (429, 500, 503) and attempt < max_retries - 1:
                     wait_time = (backoff ** attempt) + random.uniform(0.5, 1.5)
-                    logger.warning(f"Gemini API 429 Rate Limit hit. Attempt {attempt + 1}/{max_retries}. Waiting {wait_time:.1f}s before retrying...")
+                    logger.warning(f"Gemini API busy or rate limited (HTTP {status_code}). Attempt {attempt + 1}/{max_retries}. Waiting {wait_time:.1f}s before retrying...")
                     time.sleep(wait_time)
                     continue
                 else:
@@ -1036,29 +1036,30 @@ class LocalRAGAuditEngine(AuditEngine):
         seen = set()
         context_parts = []
         total_tokens = 0
+        last_page = None
         
         for d in docs:
-            src = d.metadata.get("source", "")
-            pg = d.metadata.get("page", 1)
-            key = (src, pg)
-            if key not in seen:
-                seen.add(key)
+            page = (d.metadata.get("source", ""), d.metadata.get("page", 1))
+            parent_text = d.metadata.get("parent_content", d.page_content)
+            # Several chunks of one page are all kept; only an exact repeat is dropped.
+            if (page, parent_text) in seen:
+                continue
+            seen.add((page, parent_text))
+            
+            if len(parent_text) > 4000:
+                parent_text = self._compress_text_by_sentence(parent_text)
+            header = "" if page == last_page else f"[File: {page[0]}, Page: {page[1]}]\n"
+            last_page = page
+            
+            tokens = len(parent_text) // 4
+            if total_tokens + tokens > max_tokens:
+                remaining_tokens = max_tokens - total_tokens
+                if remaining_tokens > 200:
+                    context_parts.append(f"{header}{parent_text[:remaining_tokens * 4]}\n... [Truncated due to token limit] ...")
+                break
                 
-                parent_text = d.metadata.get("parent_content", d.page_content)
-                if len(parent_text) > 4000:
-                    parent_text = self._compress_text_by_sentence(parent_text)
-                    
-                tokens = len(parent_text) // 4
-                if total_tokens + tokens > max_tokens:
-                    remaining_tokens = max_tokens - total_tokens
-                    if remaining_tokens > 200:
-                        truncated_text = parent_text[:remaining_tokens * 4] + "\n... [Truncated due to token limit] ..."
-                        context_parts.append(f"[File: {src}, Page: {pg}]\n{truncated_text}")
-                        total_tokens += remaining_tokens
-                    break
-                    
-                context_parts.append(f"[File: {src}, Page: {pg}]\n{parent_text}")
-                total_tokens += tokens
+            context_parts.append(f"{header}{parent_text}")
+            total_tokens += tokens
                 
         return "\n\n".join(context_parts)
 
@@ -2237,7 +2238,7 @@ class LocalRAGAuditEngine(AuditEngine):
         
         JSON evaluation data:
         ---
-        {{ctx_json}}
+        {ctx_json}
         ---
         
         Return ONLY the summary text, no markdown styling, no introduction.
