@@ -34,11 +34,11 @@ Each line starts with its number. Answer with one JSON object:
  "notes": [{"name": "", "value": "", "lines": [20]}]}
 
 type: "eligibility" is what the bidder must be or have done. "document" is a paper that must be submitted. "specification" is a property of what is offered.
-tables: every table or numbered list of specifications with more than 5 entries. Give only its first and last line here, and do not list its entries as rules. Each one is read separately, row by row.
+tables: every table or numbered list with more than 5 entries that describes the goods, works or services to be supplied. Never a form that the bidder fills in with its own details, a list of banks, or the contents of an invoice or guarantee. Give only its first and last line here, and do not list its entries as rules. Each one is read separately, row by row.
 List each requirement once. A certificate that proves an eligibility requirement belongs in that rule's "asks", not in a second rule.
 due: "later" for whatever the winner does or sends after the award, such as a performance guarantee, invoices, delivery or warranty service.
 must: false when the text calls it preferred, desirable or optional. List those too.
-reject_line: the number of the line which says that a bid without this is rejected or disqualified. 0 if no line says so.
+reject_line: the number of the line which says in words that a bid without this is rejected or disqualified. That something is mandatory is not enough. 0 if no line says so.
 only_if: the condition, when the rule applies to some bidders only, or who is exempt from it. Otherwise "". An exemption is never a rule of its own.
 compare, number, unit: only for a limit on one number. Write the number out in full in the unit you give.
 find: 2 to 5 words or phrases, including synonyms and the full form of abbreviations, that a bidder's proof would contain.
@@ -49,7 +49,8 @@ TABLE_PROMPT = """These lines of a tender list the specifications of what is to 
 {"rows": [[31, "Flow rate", "At least 40 litres per minute", "at least", 40, "litres per minute", true]]}
 Each row: the number of its line, a short name, what is asked with every number and unit, then "at least", "at most" or "" for a limit on one number, that number or null, its unit, and false if the entry itself is optional or preferred, otherwise true.
 Entries without a number, such as "Seal: mechanical" or "Test certificate: with each unit", count too.
-When the text covers several items, say in the name which one is meant. Skip headings and lines that ask for nothing."""
+When the text covers several items, say in the name which one is meant. Skip headings and lines that ask for nothing.
+If the lines do not describe what is to be supplied, such as a form for the bidder's details or a list of banks, answer {"rows": []}."""
 
 MERGE_PROMPT = """These rules were read from different parts of one tender, so some are listed twice and some do not belong here. Answer with one JSON object:
 {"same": [[3, 17]], "drop": [9], "reject": [{"rule": 5, "note": 2}]}
@@ -116,6 +117,12 @@ class Finding:
     why: str = ""
     file: str = ""
     page: int = 1
+
+
+# A bid is only disqualified by a rule if the line that the AI names for it speaks of rejection. In any other
+# case the rule is listed for a person to double-check. This is about wording, not about what a tender asks for.
+REJECTION = re.compile(r"reject|disqualif|ineligib|not (?:be )?(?:eligible|considered|entertained|accepted|evaluated)|"
+                       r"non-?responsive|cancell?ed|debarred|ignored|निरस्त|अस्वीकार|अयोग्य", re.I)
 
 
 def plain(text: str) -> str:
@@ -235,8 +242,11 @@ class TenderAI(AuditEngine):
                     rule = self._make_rule(raw, lines)
                     if rule:
                         rules.append(rule)
-                for table in items_of(answer, "tables"):
-                    rows = self._read_table(table, part, lines)
+                tables = items_of(answer, "tables")
+                starts = [number_of(t.get("first_line")) for t in tables]
+                for table in tables:
+                    first = number_of(table.get("first_line")) or 0
+                    rows = self._read_table(table, part, lines, min((n for n in starts if n and n > first), default=None))
                     read = {row["line"] for row in rows}  # the AI may have listed these entries as rules too
                     rules = [r for r in rules if r["type"] != SPECIFICATION or r["line"] not in read] + rows
                 for raw in items_of(answer, "notes"):
@@ -279,10 +289,15 @@ class TenderAI(AuditEngine):
             first, second = self._halve(pages)
             return self._read_rules(step + "a", first) + self._read_rules(step + "b", second)
 
-    def _read_table(self, table: Dict[str, Any], part: List[Page], lines: Dict[int, Line]) -> List[Dict[str, Any]]:
+    def _read_table(self, table: Dict[str, Any], part: List[Page], lines: Dict[int, Line],
+                    next_table: Optional[float] = None) -> List[Dict[str, Any]]:
         first, last = number_of(table.get("first_line")), number_of(table.get("last_line"))
         if first is None or last is None:
             return []
+        # The AI often ends a table too early, at a heading inside it, so its last page is read to the end.
+        last = max([last] + [p.lines[-1].number for p in part if p.lines and p.lines[0].number <= last <= p.lines[-1].number])
+        if next_table and next_table <= last:
+            last = max(next_table - 1, number_of(table.get("last_line")))
         pages = [Page(p.file, p.page, [l for l in p.lines if first <= l.number <= last]) for p in part]
         # Small models can copy a name from the prompt, so a name has to be made of words of the tender.
         known = {w for p in part for l in p.lines for w in words_of(l.text)} | {"specification", "table", "item"}
@@ -336,6 +351,10 @@ class TenderAI(AuditEngine):
         numbers = [int(n) for w in wanted for n in re.findall(r"\d+", str(w))[:1]]
         return [lines[n] for n in dict.fromkeys(numbers) if n in lines][:12]
 
+    @staticmethod
+    def _around(line: Line, lines: Dict[int, Line]) -> str:
+        return " ".join(lines[n].text for n in range(line.number - 2, line.number + 3) if n in lines)
+
     def _make_rule(self, raw: Dict[str, Any], lines: Dict[int, Line]) -> Optional[Dict[str, Any]]:
         cited = self._cited(raw, lines)
         name, asks = text_of(raw.get("name"), 90), text_of(raw.get("asks"))
@@ -343,6 +362,7 @@ class TenderAI(AuditEngine):
         if not cited or not name or text_of(raw.get("due")).lower() == "later":
             return None  # no line of the tender behind it, or nothing that a bid can show
         rejects = self._cited({"lines": raw.get("reject_line")}, lines)
+        says_so = any(REJECTION.search(self._around(l, lines)) for l in rejects)
         kind = text_of(raw.get("type")).capitalize()
         limit = number_of(raw.get("number"))
         compare = {"at least": "gte", "at most": "lte"}.get(text_of(raw.get("compare")).lower())
@@ -351,13 +371,14 @@ class TenderAI(AuditEngine):
         find = raw.get("find") if isinstance(raw.get("find"), list) else []
         return {
             "name": name, "type": kind if kind in RULE_TYPES else ELIGIBILITY, "asks": asks or name,
-            "must": raw.get("must") is not False, "reject": bool(rejects),
-            "reject_quote": f"{rejects[0].text} (page {rejects[0].page})" if rejects else "",
+            "must": raw.get("must") is not False, "reject": says_so,
+            "reject_quote": f"{rejects[0].text} (page {rejects[0].page})" if says_so else "",
             "only_if": text_of(raw.get("only_if")), "op": compare if limit is not None else None,
             "number": limit if compare else None, "unit": text_of(raw.get("unit"), 30),
             "group": text_of(raw.get("group"), 60), "find": [text_of(f, 40) for f in find[:6]], "quote": quote[:600],
             "file": cited[0].file, "page": cited[0].page, "line": cited[0].number,
-            "unsure": not numbers_in(asks) <= numbers_in(near),  # a number that is not in the tender's lines
+            # A number that is not in the tender's lines, or a rejection that the named line does not speak of.
+            "unsure": not numbers_in(asks) <= numbers_in(near) or bool(rejects and not says_so),
         }
 
     @staticmethod
@@ -394,7 +415,8 @@ class TenderAI(AuditEngine):
 
         for item in items_of(answer, "reject"):
             i, n = number_of(item.get("rule")), number_of(item.get("note"))
-            if i in listed and n and 1 <= n <= len(notes) and not listed[i]["reject"]:
+            if i in listed and n and 1 <= n <= len(notes) and not listed[i]["reject"] and REJECTION.search(
+                    notes[int(n) - 1]["quote"] + " " + notes[int(n) - 1]["required_value"]):
                 note = notes[int(n) - 1]
                 listed[i].update(reject=True, reject_quote=f"{note['quote']} (page {note['page']})")
         drop = set(ids(answer.get("drop")))

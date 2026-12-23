@@ -301,3 +301,23 @@ def test_table_name_that_is_not_in_the_tender_is_not_used():
     groups = [engine._read_table({"name": name, "first_line": 1, "last_line": 2}, [page], {l.number: l for l in lines})[0]["group"]
               for name in ("Specification of the pump", "LED wall")]
     assert groups == ["Table on page 3", "LED wall"]
+
+
+def test_a_rule_rejects_only_if_the_named_line_speaks_of_rejection():
+    texts = ["Bidders shall submit a turnover certificate.", "Phone and email of the bidder", "Name of the bank", "Branch",
+             "Address", "An Integrity Pact is needed. Bids without it are", "liable to be rejected."]
+    lines = {i: tender_ai.Line(i, t, "t.pdf", 1) for i, t in enumerate(texts, start=1)}
+    engine = tender_ai.TenderAI(FakeClient({}))
+    wrong = engine._make_rule({"name": "Turnover", "asks": "certificate", "lines": [1], "reject_line": 2}, lines)
+    right = engine._make_rule({"name": "Pact", "asks": "signed pact", "lines": [6], "reject_line": 6}, lines)
+    assert (wrong["reject"], wrong["unsure"]) == (False, True)
+    assert (right["reject"], right["unsure"]) == (True, False)
+
+
+def test_a_table_that_the_ai_ends_too_early_is_read_to_the_end_of_the_page():
+    lines = [tender_ai.Line(i, f"Property {i} value {i}", "t.pdf", 1) for i in range(1, 9)]
+    engine = tender_ai.TenderAI(FakeClient({}))
+    engine._read_rows = lambda step, pages: [{"rows": [[l.number, f"Property {l.number}", f"value {l.number}"] for p in pages for l in p.lines]}]
+    args = [tender_ai.Page("t.pdf", 1, lines)], {l.number: l for l in lines}
+    assert len(engine._read_table({"name": "Property", "first_line": 1, "last_line": 4}, *args)) == 8
+    assert len(engine._read_table({"name": "Property", "first_line": 1, "last_line": 4}, *args, 6)) == 5
