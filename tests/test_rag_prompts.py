@@ -41,3 +41,15 @@ def test_summary_prompt_contains_the_results(engine):
     engine.llm = Recorder(responses=["summary"])
     engine.narrate({"tender_id": "NW-4471"}, [VendorResult(name="Delta Systems")])
     assert "Delta Systems" in prompts[0] and "NW-4471" in prompts[0]
+
+
+def test_ai_findings_are_flags_and_do_not_disqualify(engine):
+    bid = {"tender_id": "NW-4471", "mandatory_docs": [], "pqc": []}
+    vendor = VendorResult(name="Orbit Networks")
+    engine.llm = FakeListChatModel(responses=[
+        '{"exemptions": [], "violations": [{"title": "Missing EMD", "rule": "GFR 2017", "evidence": "No EMD found"}]}'])
+    engine.evaluate_document_dependencies_and_exemptions(vendor, bid, "We supply network switches.")
+    engine._apply_disqualification_gate(vendor, bid)
+    assert [f.title for f in vendor.review_flags] == ["Missing EMD"]
+    assert not vendor.disqualified
+    assert "1 AI flag to review" in engine._summarize(vendor)

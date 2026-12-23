@@ -2084,6 +2084,9 @@ class LocalRAGAuditEngine(AuditEngine):
             super().evaluate_document_dependencies_and_exemptions(r, bid, combined_text, vector_store)
             return
 
+        # The fixed rules decide the verdict, exactly as in the deterministic mode.
+        super().evaluate_document_dependencies_and_exemptions(r, bid, combined_text)
+
         write_engine_log(f"[RAG Engine] [{r.name}] Dynamically checking document dependencies and exemptions via RAG...")
         
         # 1. Retrieve relevant pages/clauses from the entire bidder's documents using vector similarity search
@@ -2203,18 +2206,17 @@ class LocalRAGAuditEngine(AuditEngine):
                     for ed in emd_names:
                         r.missing_documents.remove(ed)
             
-            # Apply violations dynamically from LLM response
+            # The model may name rules the tender does not contain, so its findings are flagged
+            # for a person to review and do not disqualify the vendor.
             for viol in res.get("violations", []):
                 title = viol.get("title", "")
                 rule = viol.get("rule", "")
                 evidence = viol.get("evidence", "")
-                r.violations.append(Violation(title, rule, evidence))
-                write_engine_log(f"  - Dynamic Violation Detected: {title} ({rule})")
+                r.review_flags.append(Violation(title, rule, evidence))
+                write_engine_log(f"  - Flagged for human review: {title} ({rule})")
                 
         except Exception as e:
-            logger.warning(f"Dynamic RAG document dependency check failed: {e}. Falling back to base rules.")
-            # Fall back to base deterministic python rules
-            super().evaluate_document_dependencies_and_exemptions(r, bid, combined_text)
+            logger.warning(f"Dynamic RAG document dependency check failed: {e}. Only the fixed rules were applied.")
 
     def narrate(self, bid: Dict[str, Any], results: List[VendorResult]) -> Optional[str]:
         """Generates a plain-language executive narrative of the evaluation outcome using local Llama."""
@@ -2225,16 +2227,17 @@ class LocalRAGAuditEngine(AuditEngine):
         dq = [r for r in results if r.disqualified]
         ctx = {
             "tender_id": bid.get("tender_id"),
-            "responsive": [{"name": r.name, "rank": r.rank, "score": r.score,
-                            "summary": r.summary} for r in ranked],
-            "disqualified": [{"name": r.name,
-                              "reasons": [v.title for v in r.violations]} for r in dq],
+            "responsive": [{"name": r.name, "rank": r.rank, "score": r.score, "summary": r.summary,
+                            "flagged_for_human_review": [v.title for v in r.review_flags]} for r in ranked],
+            "disqualified": [{"name": r.name, "reasons": [v.title for v in r.violations],
+                              "flagged_for_human_review": [v.title for v in r.review_flags]} for r in dq],
         }
         
         prompt = ChatPromptTemplate.from_template("""
         You are a PSU tender evaluation officer. Write a concise, formal executive summary (max 120 words) of the evaluation outcome.
         Be factual, cite ranks, scores, and the decisive reasons for disqualification or ranking.
         Do not invent data beyond what is provided in the JSON below.
+        Points flagged for human review are unconfirmed and did not affect any verdict. Never give them as a reason.
         
         JSON evaluation data:
         ---

@@ -72,3 +72,13 @@ def test_fallback_logo_replaces_a_git_lfs_pointer(tmp_path):
     pointer = tmp_path / "logo.jpg"
     pointer.write_text("version https://git-lfs.github.com/spec/v1\n")
     assert base64.b64decode(get_base64_image(str(pointer))).startswith(b"\x89PNG")
+
+
+def test_review_flags_survive_saving():
+    from audit_engine import VendorResult, Violation
+    from tender_audit_platform import deserialize_results, serialize_results
+    flag = Violation("Missing EMD", "GFR 2017", "No EMD found")
+    saved = serialize_results([VendorResult(name="Orbit Networks", review_flags=[flag])])
+    assert [vars(f) for f in deserialize_results(saved)[0].review_flags] == [vars(flag)]
+    del saved[0]["review_flags"]  # audits saved before flags existed
+    assert deserialize_results(saved)[0].review_flags == []

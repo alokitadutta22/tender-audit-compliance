@@ -644,6 +644,8 @@ class VendorResult:
     missing_documents: List[str] = field(default_factory=list)
     disqualified: bool = False
     violations: List[Violation] = field(default_factory=list)
+    # Points raised by the AI beyond the fixed checks. A person decides; they never change the verdict.
+    review_flags: List[Violation] = field(default_factory=list)
     score: float = 0.0
     mandatory_score: float = 0.0
     preferred_score: float = 0.0
@@ -2190,6 +2192,13 @@ class AuditEngine:
         r.score = round(r.mandatory_score + r.preferred_score, 1)
 
     def _summarize(self, r: VendorResult) -> str:
+        summary = self._summarize_verdict(r)
+        if r.review_flags:
+            count = len(r.review_flags)
+            summary += f"\n• {count} AI flag{'s' if count > 1 else ''} to review"
+        return summary
+
+    def _summarize_verdict(self, r: VendorResult) -> str:
         if r.disqualified:
             heads = []
             if any("Invalid / Non-Compliant MAF" in v.title for v in r.violations):

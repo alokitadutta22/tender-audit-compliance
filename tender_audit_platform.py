@@ -181,6 +181,9 @@ def serialize_results(results: Optional[List[Any]]) -> Optional[List[Dict[str, A
             "missing_documents": r.missing_documents,
             "disqualified": r.disqualified,
             "violations": violations_list,
+            "review_flags": [
+                {"title": v.title, "requirement": v.requirement, "finding": v.finding} for v in r.review_flags
+            ],
             "score": r.score,
             "mandatory_score": r.mandatory_score,
             "preferred_score": r.preferred_score,
@@ -220,6 +223,7 @@ def deserialize_results(serialized: Optional[List[Dict[str, Any]]]) -> Optional[
             missing_documents=d.get("missing_documents", []),
             disqualified=d.get("disqualified", False),
             violations=violations,
+            review_flags=[Violation(**v) for v in d.get("review_flags", [])],
             score=d.get("score", 0.0),
             mandatory_score=d.get("mandatory_score", 0.0),
             preferred_score=d.get("preferred_score", 0.0),
@@ -2728,6 +2732,8 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
             tq_rec = "Responsive"
             tq_cls = "tq-ok"
             tq_details = ""
+        if r.review_flags:
+            tq_details += f"<div style='font-size:11px; margin-top:6px; color:#F59E0B; text-align: left;'>AI flags to review: {len(r.review_flags)}</div>"
             
         row_cells.append(f"""
           <td style="text-align: left;">
@@ -3053,6 +3059,23 @@ def render_violations(r: VendorResult) -> str:
     return out
 
 
+def render_review_flags(r: VendorResult) -> str:
+    if not r.review_flags:
+        return ""
+    svg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>'
+    out = (f'<div class="sh-box sh-amber">{svg}<span class="title">Flagged by AI for Human Review</span><span class="line"></span></div>'
+           '<div style="font-size: 13px; color: var(--muted); margin-bottom: 10px;">'
+           'These points did not affect the verdict or the score. Check each one against the tender.</div>')
+    for v in r.review_flags:
+        out += f"""
+        <div class="viol" style="background: rgba(245,158,11,0.08); border-color: rgba(245,158,11,0.35);">
+          <div class="vt" style="color: #F59E0B;">{html.escape(str(v.title))}</div>
+          <div class="row"><span class="k">Rule the AI cited:</span> {html.escape(str(v.requirement))}</div>
+          <div class="row"><span class="k">Finding:</span> {html.escape(str(v.finding))}</div>
+        </div>"""
+    return out
+
+
 def render_drawers(results: List[VendorResult]) -> None:
     ordered = sorted(results, key=lambda r: (r.disqualified, -(r.score)))
     
@@ -3072,7 +3095,8 @@ def render_drawers(results: List[VendorResult]) -> None:
             render_pqc(r) +
             render_matrix(r) +
             render_deviations(r) +
-            render_violations(r)
+            render_violations(r) +
+            render_review_flags(r)
         )
         
         html_blocks.append(f"""<details class="glass-panel" style="margin-bottom: 16px;">
