@@ -2151,12 +2151,15 @@ class AuditEngine:
         # PQC gate
         for p in r.pqc:
             if p.label == tender_parsing.ORDER_VALUE_LABEL:
-                # Order dates, similar items and the relaxation for MSEs and startups need a person.
+                # Order dates and similar items need a person, and so do orders that could not be read.
+                relaxation = ("This tender allows no relaxation for MSEs or startups."
+                              if tender_parsing.rules_out_relaxation(getattr(self, "bid_text", "") or bid.get("raw", ""))
+                              else "Check whether the tender relaxes this for MSEs or startups.")
                 r.review_flags.append(Violation(
                     "Confirm the past orders" if p.passed else "Past orders look too small",
                     f"Orders in the last five years for similar items: {p.required}.",
                     f"{p.provided}. " + ("Check their dates and that the items are similar."
-                                         if p.passed else "Check for orders that were not read, and for an MSE or startup relaxation.")))
+                                         if p.passed else f"Check for orders that were not read. {relaxation}")))
             elif not p.passed:
                 r.violations.append(Violation(
                     f"Pre-Qualification Failure — {p.label}",

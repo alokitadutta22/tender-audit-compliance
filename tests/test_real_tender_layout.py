@@ -124,3 +124,11 @@ def test_each_page_goes_to_the_table_it_covers_best():
     pages = tender_parsing.find_table_pages({"scan.pdf": "--- PAGE 1 ---\nHaze Bezel Warranty YES\n--- PAGE 2 ---\nAbout us"}, rows)
     assert [p[1] for p in pages["display"]] == [1]
     assert pages["wall"] == []
+
+
+def test_flag_says_when_the_tender_allows_no_relaxation():
+    assert not tender_parsing.rules_out_relaxation(TENDER)
+    assert tender_parsing.rules_out_relaxation("Relaxation of Norms for Startups and Micro & Small Enterprises-2016 : NOT\nAPPLICABLE")
+    assert tender_parsing.rules_out_relaxation("MSE Relaxation for Years of Experience and Turnover No")
+    flag = next(f for f in audit().review_flags if f.title == "Past orders look too small")
+    assert "Check whether the tender relaxes this" in flag.finding

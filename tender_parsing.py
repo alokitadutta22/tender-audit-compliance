@@ -338,6 +338,12 @@ def parse_order_criterion(text: str) -> List[Tuple[int, float]]:
     return choices
 
 
+def rules_out_relaxation(bid_text: str) -> bool:
+    """Whether the tender says that small firms and startups get no relaxation of the experience criterion."""
+    return bool(re.search(r"relaxation\s+of\s+norms\s+for\s+start-?ups[^:\n]{0,80}:\s*not\s+applicable"
+                          r"|(?:mse|start-?up)\s+relaxation\s+for\s+years\s+of\s+experience\s+and\s+turnover\s+no\b", bid_text, re.I))
+
+
 def describe_order_criterion(choices: List[Tuple[int, float]]) -> str:
     return " or ".join(f"{n} order{'s' if n > 1 else ''} ≥ INR {v / 1e5:.2f} Lakh" for n, v in choices)
 
