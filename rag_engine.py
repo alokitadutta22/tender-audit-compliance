@@ -65,6 +65,17 @@ from langchain_core.language_models.chat_models import SimpleChatModel
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import BaseMessage
 
+SPECS_PER_CALL = 15
+
+SPEC_TABLE_RULE = """
+        The context is the tender's own specification table, sent back by the vendor. The parameter names and required
+        values are printed by the buyer and are NOT the vendor's answer. The vendor's answer is only what was added beside a
+        row, such as YES, NO, a tick or its own value. Never repeat the required value as the answer. Use "match" or "fail" only when you can see that answer for that row, and
+        quote it in "provided". If the answer is blank or unreadable, or you cannot tell which row it belongs to, use
+        "lacking".
+"""
+
+
 class CachedEmbeddings(Embeddings):
     def __init__(self, inner_embeddings: Embeddings, cache_file: str = ".embeddings_cache.pkl"):
         self.inner = inner_embeddings
@@ -334,6 +345,8 @@ class GroqChatModel(SimpleChatModel):
             "temperature": 0.0,
             "max_tokens": 4096
         }
+        if self.model_name.startswith("openai/gpt-oss"):
+            body["reasoning_effort"] = "low"  # reasoning shares max_tokens with the answer
             
         import time
         max_retries = 8
@@ -369,6 +382,10 @@ class GroqChatModel(SimpleChatModel):
                     wait_time = raw_wait
                     logger.warning(f"Groq API 429 Rate Limit hit. Attempt {attempt + 1}/{max_retries}. Waiting {wait_time:.1f}s before retrying...")
                     time.sleep(wait_time)
+                    continue
+                elif status_code == 413 and body["max_tokens"] > 2048:
+                    # The free tier counts the room kept for the answer against its limit per minute.
+                    body["max_tokens"] = 2048
                     continue
                 else:
                     logger.error(f"Groq API HTTP Error {status_code}: {http_err.read().decode('utf-8', errors='ignore')}")
@@ -758,7 +775,9 @@ class LocalRAGAuditEngine(AuditEngine):
         
         prompt = ChatPromptTemplate.from_messages([
             SystemMessage(content=system_prompt),
-            ("user", "Relevant Tender Content extracted from full document:\n{tender_content}")
+            ("user", "Relevant Tender Content extracted from full document:\n{tender_content}" + (
+                "\n\nThe specification tables are read separately, so return empty lists for "
+                "'mandatory_specs' and 'preferred_specs'." if tender_parsing.parse_spec_tables(text or "") else ""))
         ])
         
         chain = prompt | self.llm
@@ -1588,10 +1607,17 @@ class LocalRAGAuditEngine(AuditEngine):
                 bid_page=bid_page
             )
 
-    def extract_all_specs_rag(self, vector_store: Chroma, specs: List[Dict[str, Any]], mandatory: bool) -> List[SpecResult]:
-        """Extracts and audits a list of technical parameters in a single LLM call to save time."""
+    def extract_all_specs_rag(self, vector_store: Chroma, specs: List[Dict[str, Any]], mandatory: bool,
+                              table_pages: Optional[List[Tuple[str, int, str]]] = None) -> List[SpecResult]:
+        """Audits technical parameters in batches, small enough that the model's answer is not cut off.
+
+        table_pages: the vendor's pages with the tender's specification table, when the tender has one.
+        """
         if not specs:
             return []
+        if len(specs) > SPECS_PER_CALL:
+            return [r for i in range(0, len(specs), SPECS_PER_CALL)
+                    for r in self.extract_all_specs_rag(vector_store, specs[i:i + SPECS_PER_CALL], mandatory, table_pages)]
             
         labels = [s["label"] for s in specs]
         query = "Technical datasheet specifications: " + ", ".join(labels[:5])
@@ -1606,6 +1632,8 @@ class LocalRAGAuditEngine(AuditEngine):
         except Exception:
             pass
             
+        if table_pages:
+            docs = [Document(page_content=text, metadata={"source": f, "page": page}) for f, page, text in table_pages]
         if not docs:
             # Fall back to similarity search with a high k to capture all pages
             docs = self._similarity_search_filtered(vector_store, query, k=8, doc_type="Technical Datasheet / Bid")
@@ -1638,9 +1666,9 @@ class LocalRAGAuditEngine(AuditEngine):
         - "status": ("match", "fail", or "lacking")
         - "source_file": (string filename where you found this information)
         - "page": (integer page number where you found this information)
-        
+        {table_rule}
         Important: Output ONLY the raw JSON block. No explanation.
-        """)
+        """).partial(table_rule=SPEC_TABLE_RULE if table_pages else "")
         
         # Format parameters for the prompt
         params_str = ""
@@ -1696,7 +1724,7 @@ class LocalRAGAuditEngine(AuditEngine):
                     
                     results.append(SpecResult(
                         param=label,
-                        required=self._fmt(required, unit) if op != "bool" else "Required",
+                        required=self._fmt(required, unit) if op != "bool" else str(required) if s.get("row") else "Required",
                         provided=provided_val + page_info,
                         status=status,
                         mandatory=mandatory,
@@ -1705,11 +1733,18 @@ class LocalRAGAuditEngine(AuditEngine):
                         bid_file=bid_file,
                         bid_page=bid_page
                     ))
+                elif table_pages:
+                    results.append(SpecResult(label, str(required), "[DATA LACKING]", "lacking", mandatory))
                 else:
                     # Fallback to individual check if missing from batch response
                     results.append(self.extract_spec_rag(vector_store, s, mandatory))
             return results
         except Exception as e:
+            if table_pages:
+                # One call per row of a long table would use up a day's free quota.
+                logger.error(f"Batch spec extraction failed: {e}. Keeping the result of the fixed rules.")
+                return [SpecResult(s["label"], str(s.get("required_value", "")), "[DATA LACKING]", "lacking", mandatory)
+                        for s in specs]
             logger.error(f"Batch spec extraction failed: {e}. Falling back to individual extraction.")
             results = []
             for s in specs:
@@ -1756,8 +1791,12 @@ class LocalRAGAuditEngine(AuditEngine):
         import re
         from audit_engine import resolve_actual_document_page
         
+        # The search below looks at one page per document, so it is only used for what the fixed rules did not find.
+        fixed = self._validate_document_checklist_deterministic(mandatory_docs, inventory, combined_text)
         for doc in mandatory_docs:
-            if doc in present_docs:
+            if fixed[doc]["status"] != "Missing":
+                checklist_results[doc] = fixed[doc]
+            elif doc in present_docs:
                 item = present_docs[doc]
                 filename = item.filename
                 
@@ -1968,9 +2007,30 @@ class LocalRAGAuditEngine(AuditEngine):
             if unresolved_mand_specs:
                 write_engine_log(f"  - Specs: {len(unresolved_mand_specs)} mandatory parameters unresolved by regex. Querying semantic RAG fallback...")
                 try:
-                    rag_specs = self.extract_all_specs_rag(vector_store, unresolved_mand_specs, True)
-                    for r_spec, idx in zip(rag_specs, unresolved_mand_indices):
-                        mand_specs_results[idx] = r_spec
+                    rows = [s["row"] for s in bid.get("mandatory_specs", []) if s.get("row")]
+                    read_by_ai = 0
+                    if rows:
+                        for table, pages in tender_parsing.find_table_pages(files, rows).items():
+                            unread = [(s, i) for s, i in zip(unresolved_mand_specs, unresolved_mand_indices)
+                                      if s["row"]["table"] == table]
+                            if not pages:
+                                continue  # the vendor sent no copy of this table, so there is nothing to read
+                            answers = self.extract_all_specs_rag(vector_store, [s for s, _ in unread], True, pages)
+                            for answer, (spec, idx) in zip(answers, unread):
+                                # Models tend to repeat the buyer's requirement as if it were the vendor's answer.
+                                if answer.status != "lacking" and not tender_parsing.is_only_the_requirement(
+                                        spec["row"], answer.provided):
+                                    mand_specs_results[idx] = answer
+                                    read_by_ai += 1
+                    else:
+                        rag_specs = self.extract_all_specs_rag(vector_store, unresolved_mand_specs, True)
+                        for r_spec, idx in zip(rag_specs, unresolved_mand_indices):
+                            mand_specs_results[idx] = r_spec
+                    if rows and read_by_ai:
+                        result.review_flags.append(Violation(
+                            f"{read_by_ai} specification answers were read by the AI",
+                            "The fixed rules could not read these answers.",
+                            "They come from scanned or unusual pages, so compare them with the pages before relying on the score."))
                 except Exception as spec_err:
                     logger.error(f"Mandatory specs RAG extraction failed: {spec_err}.")
 
@@ -2202,13 +2262,8 @@ class LocalRAGAuditEngine(AuditEngine):
                 reason = ex.get("reason", "")
                 
                 if doc == "Manufacturer's Authorization Form (MAF)" and status == "Exempted":
-                    write_engine_log(f"  - Dynamic Exemption: Waiving MAF requirement for {r.name}. Reason: {reason}")
-                    if r.maf:
-                        r.maf.status = MAF_VALID
-                        r.maf.evidence = f"Exempted via RAG audit: {reason}"
-                    # Remove from missing documents list if present
-                    if "Manufacturer's Authorization Form (MAF)" in r.missing_documents:
-                        r.missing_documents.remove("Manufacturer's Authorization Form (MAF)")
+                    if r.maf and r.maf.status != MAF_VALID:
+                        self._flag_possible_maf_exemption(r, reason)
                         
                 elif (doc == "EMD" or "earnest money" in str(doc).lower()) and status == "Exempted":
                     write_engine_log(f"  - Dynamic Exemption: Waiving EMD requirement for {r.name}. Reason: {reason}")

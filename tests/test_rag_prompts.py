@@ -62,3 +62,45 @@ def test_table_rows_and_order_values_do_not_depend_on_the_ai(engine):
     assert bid["tender_id"] == "ABC25X1234"
     assert [s["label"] for s in bid["mandatory_specs"]] == ["Brightness", "Contrast", "Warranty", "Speaker"]
     assert [p["key"] for p in bid["pqc"]] == ["order_value"]
+
+
+def test_documents_found_by_the_fixed_rules_are_not_searched_for_again(engine):
+    from audit_engine import InventoryItem
+    pages = "--- FILE company.pdf ---\n--- PAGE 1 ---\nPAN Card AAAPL1234C\n--- PAGE 2 ---\nGST Registration 19AAAPL1234C1Z5"
+    engine._similarity_search_filtered = lambda *args, **kwargs: []  # a search that misses the page
+    docs = engine._validate_document_checklist_rag(
+        None, ["PAN Card", "GST Registration"], [InventoryItem("company.pdf", "Unclassified Document", "Readable")], pages)
+    assert [d["status"] for d in docs.values()] == ["Compliant", "Compliant"]
+
+
+def test_long_specification_tables_are_asked_in_batches_and_blank_rows_stay_unread(engine):
+    import json
+    asked = []
+
+    class Reader(FakeListChatModel):
+        def _call(self, messages, *args, **kwargs):
+            prompt = messages[0].content
+            labels = [line.split('"')[1] for line in prompt.split("\n") if "- Parameter: " in line]
+            asked.append(len(labels))
+            assert "NOT the vendor's answer" in prompt and "Row 1 YES" in prompt
+            return json.dumps({"specs": [{"label": labels[0], "provided": "YES", "status": "match", "page": 2}]})
+
+    engine.llm = Reader(responses=[""])
+    specs = [{"label": f"Row {i}", "op": "bool", "required_value": f"{i} mm", "row": {}} for i in range(1, 41)]
+    results = engine.extract_all_specs_rag(None, specs, True, [("scan.pdf", 2, "Row 1 YES")])
+    assert asked == [15, 15, 10]
+    assert [r.param for r in results if r.status == "match"] == ["Row 1", "Row 16", "Row 31"]
+    assert len(results) == 40
+
+
+def test_ai_cannot_waive_a_missing_authorisation(engine):
+    from audit_engine import MAFResult, MAF_MISSING
+    maf = "Manufacturer's Authorization Form (MAF)"
+    vendor = VendorResult(name="Orbit Networks", maf=MAFResult(status=MAF_MISSING, evidence="No MAF"))
+    bid = {"tender_id": "NW-4471", "mandatory_docs": [maf], "pqc": []}
+    engine.llm = FakeListChatModel(responses=[
+        '{"exemptions": [{"doc": "%s", "status": "Exempted", "reason": "Udyam"}], "violations": []}' % maf])
+    engine.evaluate_document_dependencies_and_exemptions(vendor, bid, "We supply network switches.")
+    engine._apply_disqualification_gate(vendor, bid)
+    assert vendor.disqualified
+    assert [f.title for f in vendor.review_flags] == ["May be exempt from the MAF"]

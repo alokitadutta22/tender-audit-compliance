@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from difflib import SequenceMatcher
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 PAGE_MARKER = re.compile(r"--- PAGE (\d+) ---")
@@ -101,6 +102,43 @@ def _row_pattern(*parts: str) -> str:
 def find_row(text: str, row: Dict[str, Any]) -> Optional[int]:
     m = re.search(r"(?<![^\W_])" + _row_pattern(row["label"], row["value"]), text, re.I)
     return m.start() if m else None
+
+
+def find_table_pages(files: Dict[str, str], rows: List[Dict[str, Any]],
+                     limit: int = 3) -> Dict[str, List[Tuple[str, int, str]]]:
+    """For each table, the (file, page, text) of the vendor's pages that hold it.
+
+    Tables share rows such as "Warranty", so a page belongs to the table it covers best.
+    """
+    labels: Dict[str, set] = {}
+    for r in rows:
+        labels.setdefault(r["table"], set()).add(_row_pattern(r["label"]))
+    found: Dict[str, List[Tuple[float, Tuple[str, int, str]]]] = {table: [] for table in labels}
+    seen = set()
+    for filename, text in files.items():
+        for page, content in split_pages(text):
+            covered = {table: sum(bool(re.search(p, content, re.I)) for p in patterns) / len(patterns)
+                       for table, patterns in labels.items()}
+            best = max(covered.values(), default=0)
+            if best < 0.3 or _letters(content) in seen:
+                continue
+            seen.add(_letters(content))
+            for table, share in covered.items():
+                if share > 0.8 * best:
+                    found[table].append((share, (filename, page, content)))
+    return {table: [entry for _, entry in sorted(pages, key=lambda p: -p[0])[:limit]] for table, pages in found.items()}
+
+
+def is_only_the_requirement(row: Dict[str, Any], answer: str) -> bool:
+    """Whether a quoted "answer" is just what the buyer printed in that row, give or take scanning errors."""
+    answer = re.sub(r"\(Pg \d+\)", "", answer).lower()
+    printed = f"{row['label']} {row['value']}".lower()
+    verdict = r"\b(?:yes|no|not|complied|comply|complies|compliant|accepted|agreed)\b|[✓✔]"
+    if len(re.findall(verdict, answer)) > len(re.findall(verdict, printed)):
+        return False
+    squash = lambda text: re.sub(r"[\W_]+", "", text)
+    return any(SequenceMatcher(None, squash(answer), squash(text)).ratio() >= 0.8
+               for text in (printed, row["value"].lower(), row["label"].lower())) or not squash(answer)
 
 
 class RowAnswer(NamedTuple):

@@ -106,3 +106,20 @@ def test_gem_bid_number_is_accepted_but_flagged():
 def test_pan_shows_a_partnership_firm():
     assert tender_parsing.is_partnership("Orbit Systems", "PAN: AAAFO1234C")
     assert not tender_parsing.is_partnership("Orbit Systems", "PAN: AAAPO1234C")
+
+
+def test_repeating_the_requirement_is_not_an_answer():
+    row = {"table": "", "label": "Pixel Pitch", "value": "1.5 mm"}
+    assert tender_parsing.is_only_the_requirement(row, "1.5 mm (Pg 8)")
+    assert tender_parsing.is_only_the_requirement(row, "Pixel Pitch 1.5 mm")
+    assert tender_parsing.is_only_the_requirement(row, "l1.5mm")  # a scanning error, not an answer
+    assert not tender_parsing.is_only_the_requirement(row, "1.5 mm YES (Pg 8)")
+    assert not tender_parsing.is_only_the_requirement(row, "1.2 mm")
+
+
+def test_each_page_goes_to_the_table_it_covers_best():
+    rows = [{"table": t, "label": l, "value": "x"} for t, labels in {
+        "wall": ["Pitch", "Diode", "Refresh", "Warranty"], "display": ["Haze", "Bezel", "Stand", "Warranty"]}.items() for l in labels]
+    pages = tender_parsing.find_table_pages({"scan.pdf": "--- PAGE 1 ---\nHaze Bezel Warranty YES\n--- PAGE 2 ---\nAbout us"}, rows)
+    assert [p[1] for p in pages["display"]] == [1]
+    assert pages["wall"] == []

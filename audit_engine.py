@@ -2115,24 +2115,19 @@ class AuditEngine:
 
         # MAF gate
         if maf_required:
-            if has_udyam:
-                # Udyam Registration Certificate waives MAF requirement
-                write_engine_log(f"  - MAF Exemption: Bidder has valid Udyam Registration. Waiving Manufacturer's Authorization Form (MAF) requirement.")
-                if r.maf:
-                    r.maf.status = MAF_VALID
-                    r.maf.evidence = "Exempted (Valid Udyam Registration Certificate submitted, waiving Manufacturer's Authorization Form requirement)."
-            else:
-                if r.maf and r.maf.status == MAF_MISSING:
-                    r.violations.append(Violation(
-                        "Missing Mandatory Document — MAF",
-                        f'Section 3.1: A valid MAF signed by the OEM referencing Tender No. '
-                        f'"{tender_id}" is an absolute prerequisite for technical qualification.',
-                        r.maf.evidence))
-                elif r.maf and r.maf.status == MAF_INVALID:
-                    r.violations.append(Violation(
-                        "Invalid / Non-Compliant MAF",
-                        f'Section 3.1: The MAF must be on OEM letterhead and reference Tender No. "{tender_id}".',
-                        r.maf.evidence))
+            if has_udyam and r.maf and r.maf.status != MAF_VALID:
+                self._flag_possible_maf_exemption(r, "The bidder submitted a Udyam Registration Certificate.")
+            if r.maf and r.maf.status == MAF_MISSING:
+                r.violations.append(Violation(
+                    "Missing Mandatory Document — MAF",
+                    f'Section 3.1: A valid MAF signed by the OEM referencing Tender No. '
+                    f'"{tender_id}" is an absolute prerequisite for technical qualification.',
+                    r.maf.evidence))
+            elif r.maf and r.maf.status == MAF_INVALID:
+                r.violations.append(Violation(
+                    "Invalid / Non-Compliant MAF",
+                    f'Section 3.1: The MAF must be on OEM letterhead and reference Tender No. "{tender_id}".',
+                    r.maf.evidence))
 
         if r.maf and r.maf.status == MAF_VALID and r.maf.review_note:
             r.review_flags.append(Violation(
@@ -2172,6 +2167,14 @@ class AuditEngine:
         r.status = STATUS_DISQUALIFIED if r.disqualified else STATUS_RESPONSIVE
 
     @staticmethod
+    def _flag_possible_maf_exemption(r: VendorResult, reason: str) -> None:
+        """A tender may exempt small enterprises from the MAF, but only a person can say whether this one does."""
+        title = "May be exempt from the MAF"
+        if title not in [f.title for f in r.review_flags]:
+            r.review_flags.append(Violation(
+                title, "The bidder stays disqualified unless this tender exempts micro and small enterprises from the MAF.", reason))
+
+    @staticmethod
     def _match_checklist_to_maf(r: VendorResult) -> None:
         """The checklist only looks for the document's name, so the MAF check decides its entry."""
         for doc, entry in r.document_checklist.items():
@@ -2179,10 +2182,10 @@ class AuditEngine:
                 if r.maf.status == MAF_MISSING:
                     entry.update(status="Missing", page=None, file=None, finding=r.maf.evidence)
                 elif r.maf.source_file:
-                    entry.update(status="Compliant" if r.maf.status == MAF_VALID else "Non-Compliant",
-                                 page=r.maf.page, file=r.maf.source_file)
-                    if r.maf.status != MAF_VALID:
-                        entry["finding"] = "Found, but it does not meet the requirements. See the MAF check."
+                    valid = r.maf.status == MAF_VALID
+                    entry.update(status="Compliant" if valid else "Non-Compliant", page=r.maf.page, file=r.maf.source_file,
+                                 finding="Present and verified." if valid
+                                 else "Found, but it does not meet the requirements. See the MAF check.")
 
     @staticmethod
     def _flag_unread_answers(r: VendorResult, bid: Dict[str, Any]) -> None:
