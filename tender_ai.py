@@ -46,8 +46,9 @@ notes: facts of the tender that decide how bids are judged, such as the evaluati
 Leave out what a bidder merely may do, how the buyer will act or calculate, general duties such as honesty, instructions on using the website, and the wording of empty forms. If the text has no such requirements, return empty lists. Write names in plain words and keep every text short."""
 
 TABLE_PROMPT = """These lines of a tender list the specifications of what is to be supplied or done. Turn every entry into one rule, in the same order, without leaving any out. Answer with one JSON object:
-{"rows": [[31, "Flow rate", "At least 40 litres per minute", "at least", 40, "litres per minute"]]}
-Each row: the number of its line, a short name, what is asked with every number and unit, then "at least", "at most" or "" for a limit on one number, that number or null, and its unit.
+{"rows": [[31, "Flow rate", "At least 40 litres per minute", "at least", 40, "litres per minute", true]]}
+Each row: the number of its line, a short name, what is asked with every number and unit, then "at least", "at most" or "" for a limit on one number, that number or null, its unit, and false if the entry itself is optional or preferred, otherwise true.
+Entries without a number, such as "Seal: mechanical" or "Test certificate: with each unit", count too.
 When the text covers several items, say in the name which one is meant. Skip headings and lines that ask for nothing."""
 
 MERGE_PROMPT = """These rules were read from different parts of one tender, so some are listed twice and some do not belong here. Answer with one JSON object:
@@ -171,7 +172,7 @@ def show(pages: List[Page]) -> str:
 
 def best_pages(rule: Dict[str, Any], pages: List[Page], count: int) -> List[Page]:
     """Pages that share the most telling words with the rule (BM25), with the bidder's own pages first."""
-    query = set(words_of(" ".join([rule["name"], rule["asks"], *rule.get("find", [])])))
+    query = set(words_of(" ".join([rule["name"], rule["asks"], rule.get("group", ""), *rule.get("find", [])])))
     average = sum(sum(p.words.values()) for p in pages) / max(len(pages), 1) or 1
     seen_in = {w: sum(1 for p in pages if w in p.words) for w in query}
     scored = []
@@ -284,17 +285,25 @@ class TenderAI(AuditEngine):
             return []
         pages = [Page(p.file, p.page, [l for l in p.lines if first <= l.number <= last]) for p in part]
         name = text_of(table.get("name"), 80)
-        rules = []
-        for answer in self._read_rows(f"Read the table: {name}", [p for p in pages if p.lines]):
-            for row in answer.get("rows") if isinstance(answer.get("rows"), list) else []:
-                if isinstance(row, list) and len(row) >= 3:
-                    row += [None] * (6 - len(row))
-                    rule = self._make_rule({
-                        "lines": row[0], "name": row[1], "asks": row[2], "compare": row[3], "number": row[4], "unit": row[5],
-                        "type": SPECIFICATION, "must": table.get("must"), "reject_line": table.get("reject_line")}, lines)
-                    if rule:
-                        rules.append(rule)
-        return rules
+        rules: List[Dict[str, Any]] = []
+        step = f"Read the table: {name}"
+        for _ in range(2):  # the second time only for the lines that the first answer passed over
+            read = {r["line"] for r in rules}
+            left = [Page(p.file, p.page, [l for l in p.lines if l.number not in read]) for p in pages]
+            for answer in self._read_rows(step, [p for p in left if p.lines]):
+                for row in answer.get("rows") if isinstance(answer.get("rows"), list) else []:
+                    if isinstance(row, list) and len(row) >= 3:
+                        rule = self._table_rule(row + [None] * (7 - len(row)), table, lines)
+                        if rule and rule["line"] not in read:
+                            rules.append(rule)
+            step = f"Look again for missed rows: {name}"
+        return sorted(rules, key=lambda r: r["line"])
+
+    def _table_rule(self, row: List[Any], table: Dict[str, Any], lines: Dict[int, Line]) -> Optional[Dict[str, Any]]:
+        return self._make_rule({
+            "group": table.get("name"), "lines": row[0], "name": row[1], "asks": row[2], "compare": row[3], "number": row[4], "unit": row[5],
+            "type": SPECIFICATION, "must": table.get("must") is not False and row[6] is not False,
+            "reject_line": table.get("reject_line")}, lines)
 
     def _read_rows(self, step: str, pages: List[Page]) -> List[Dict[str, Any]]:
         if not pages:
@@ -341,7 +350,7 @@ class TenderAI(AuditEngine):
             "reject_quote": f"{rejects[0].text} (page {rejects[0].page})" if rejects else "",
             "only_if": text_of(raw.get("only_if")), "op": compare if limit is not None else None,
             "number": limit if compare else None, "unit": text_of(raw.get("unit"), 30),
-            "find": [text_of(f, 40) for f in find[:6]], "quote": quote[:600],
+            "group": text_of(raw.get("group"), 60), "find": [text_of(f, 40) for f in find[:6]], "quote": quote[:600],
             "file": cited[0].file, "page": cited[0].page, "line": cited[0].number,
             "unsure": not numbers_in(asks) <= numbers_in(near),  # a number that is not in the tender's lines
         }
@@ -354,9 +363,11 @@ class TenderAI(AuditEngine):
         kept["only_if"] = kept["only_if"] or other["only_if"]
 
     def _merge(self, rules: List[Dict[str, Any]], notes: List[Dict[str, str]]) -> List[Dict[str, Any]]:
-        unique: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        unique: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         for rule in rules:
-            first = unique.setdefault((plain(rule["name"]), plain(rule["asks"])), rule)
+            # Two items of a tender can have the same specification, so for those the line counts too.
+            line = rule["line"] if rule["type"] == SPECIFICATION else None
+            first = unique.setdefault((plain(rule["name"]), plain(rule["asks"]), line), rule)
             self._join(first, rule)
         rules = list(unique.values())
         # Specifications stay as they are: rows of a table look alike but are different rules.
@@ -470,7 +481,7 @@ class TenderAI(AuditEngine):
     def _check_batch(self, step: str, rules: List[Dict[str, Any]], pages: List[Page]) -> Dict[int, Finding]:
         limit = {"gte": "at least", "lte": "at most"}
         asked = "\n".join(
-            f"Rule {r['id']}: {r['name']}. {r['asks']}"
+            f"Rule {r['id']}: {r['name']}. {r['asks']}" + (f" [part of: {r['group']}]" if r.get("group") else "")
             + (f" [limit: {limit[r['op']]} {r['number']:g} {r['unit']}]" if r.get("op") in limit and r.get("number") is not None else "")
             + (f" [condition: {r['only_if']}]" if r.get("only_if") else "") for r in rules)
         try:
@@ -579,7 +590,11 @@ class TenderAI(AuditEngine):
 def bid_from_rules(rules: List[Dict[str, Any]], tender_id: str, notes: List[Dict[str, str]], text: str,
                    read_by: str) -> Dict[str, Any]:
     """The form in which the app's pages show a tender. "rules" is what the audit uses."""
-    names: Counter = Counter()
+    names = Counter(rule["name"] for rule in rules)
+    for rule in rules:
+        if names[rule["name"]] > 1 and rule.get("group"):
+            rule["name"] = f"{rule['name']} ({rule['group']})"
+    names = Counter()
     for rule in rules:  # results are looked up by name, so every name has to be different
         names[rule["name"]] += 1
         if names[rule["name"]] > 1:

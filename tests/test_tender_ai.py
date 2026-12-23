@@ -260,3 +260,12 @@ def test_app_reads_rules_checks_vendors_and_shows_the_log(monkeypatch, tmp_path)
     result, = app.session_state["results"]
     assert result.name == "Annapurna" and result.score == 75
     assert next(m for m in app.metric if m.label == "AI requests").value == "4"
+
+
+def test_same_specification_for_two_items_stays_two_rules():
+    engine = tender_ai.TenderAI(FakeClient({}))
+    row = {"type": tender_ai.SPECIFICATION, "asks": "3 years", "name": "Warranty", "reject": False, "only_if": "",
+           "must": True, "page": 1, "quote": "", "reject_quote": ""}
+    rules = engine._merge([{**row, "line": 4, "group": "Pump A"}, {**row, "line": 9, "group": "Pump B"}, {**row, "line": 9}], [])
+    names = [r["name"] for r in tender_ai.bid_from_rules(rules, "", [], "", "")["rules"]]
+    assert names == ["Warranty (Pump A)", "Warranty (Pump B)"]

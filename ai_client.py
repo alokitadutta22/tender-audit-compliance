@@ -118,6 +118,8 @@ class AIClient:
                     raise AnswerCutOff(problem)
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", "ignore")
+                if "Request too large" in body:  # waiting does not help
+                    raise AnswerCutOff(f"Too much at once for {self.model}; asking in smaller parts")
                 if "json_validate_failed" in body:  # Groq checks the format itself, and the same question fails again
                     raise AnswerCutOff("The answer was not in the expected format; asking in smaller parts")
                 problem = f"{self.provider} answered HTTP {e.code}: {self._reason(body)}"
