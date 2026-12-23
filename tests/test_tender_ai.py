@@ -1,0 +1,262 @@
+"""Checks for the audit without built-in rules. A stand-in for the model answers, so no key or network is needed."""
+
+import json
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import ai_client
+import run_log
+import tender_ai
+from ai_client import AIClient, AIError, AnswerCutOff
+
+CATERING = """--- PAGE 1 ---
+Canteen services for the hostel. Tender ref: HST/CAT/07
+Bidders must hold a valid FSSAI licence. Bids without it will be rejected.
+The bidder must have served at least 400 meals a day.
+--- PAGE 2 ---
+Kitchen staff must be vaccinated.
+A tasting menu is desirable.
+"""
+RULES = {
+    "tender_number": {"value": "HST/CAT/07", "line": 1},
+    "rules": [
+        {"name": "FSSAI licence", "type": "document", "asks": "Valid FSSAI licence", "lines": [2], "must": True,
+         "reject_line": 2, "find": ["FSSAI", "food licence"]},
+        {"name": "Meals a day", "type": "eligibility", "asks": "At least 400 meals a day", "lines": [3], "must": True,
+         "reject_line": 0, "compare": "at least", "number": 400, "unit": "meals a day", "find": ["meals", "served"]},
+        {"name": "Vaccinated staff", "type": "specification", "asks": "Kitchen staff vaccinated", "lines": [4],
+         "must": True, "find": ["vaccinated"]},
+        {"name": "Tasting menu", "type": "specification", "asks": "Tasting menu", "lines": [5], "must": False,
+         "find": ["tasting", "menu"]},
+        {"name": "ISO certificate", "type": "document", "asks": "ISO 9001", "lines": [99], "must": True},
+        {"name": "Monthly bill", "type": "document", "asks": "Bill", "lines": [1], "due": "later", "must": True},
+    ],
+    "notes": [],
+}
+
+
+class FakeClient:
+    page_chars, provider, model = 10000, "Test", "test-model"
+
+    def __init__(self, checks):
+        self.checks, self.log, self.questions = checks, run_log.RunLog(), []
+
+    def ask(self, step, system, question):
+        self.questions.append((step, question))
+        if system == tender_ai.RULES_PROMPT:
+            return RULES
+        if system == tender_ai.TABLE_PROMPT:
+            return {"rows": [[int(n), text.split("  ")[0], text] for n, text in re.findall(r"^(\d+): (.*  .*)$", question, re.M)]}
+        if system != tender_ai.CHECK_PROMPT:
+            return {}
+        answers = []
+        for number, name in re.findall(r"^Rule (\d+): ([^.]*)\.", question, re.M):
+            answer = dict(self.checks.get(name) or {"result": "not_found"})
+            words = answer.pop("at", None)
+            if words:  # the model answers with the number of the line that it read
+                answer["lines"] = [int(n) for n, text in re.findall(r"^(\d+)(?: T)?: (.*)$", question, re.M) if words in text][:1]
+            answers.append({"rule": int(number), **answer})
+        return {"answers": answers}
+
+
+def audit(offer, checks, edit=None):
+    engine = tender_ai.TenderAI(FakeClient(checks))
+    bid = engine.parse_master_bid(CATERING)
+    if edit:
+        edit(bid["rules"])
+    return engine.analyze_vendor("Annapurna", {"offer.pdf": offer}, {}, bid)
+
+
+GOOD = {"FSSAI licence": {"result": "meets", "value": "Lic. 1234", "at": "Lic. 1234"},
+        "Meals a day": {"result": "meets", "value": "650", "number": 650, "at": "650 meals"},
+        "Vaccinated staff": {"result": "meets", "value": "Yes", "at": "vaccinated: Yes"}}
+OFFER = """--- PAGE 1 ---
+FSSAI food licence Lic. 1234 in our name
+--- PAGE 2 ---
+We have served 650 meals daily since 2019
+Kitchen staff vaccinated: Yes
+"""
+
+
+def test_rules_come_only_from_the_tender():
+    bid = tender_ai.TenderAI(FakeClient({})).parse_master_bid(CATERING)
+    assert bid["tender_id"] == "HST/CAT/07"
+    # The ISO rule points at a line that does not exist, so it is not a rule of this tender.
+    assert [r["name"] for r in bid["rules"]] == ["FSSAI licence", "Meals a day", "Vaccinated staff", "Tasting menu"]
+    assert bid["rules"][2]["quote"] == "Kitchen staff must be vaccinated."
+    assert bid["rules"][2]["page"] == 2
+    assert bid["mandatory_docs"] == ["FSSAI licence"]
+    assert bid["pages_without_rules"] == []
+
+
+def test_every_row_of_a_specification_table_becomes_a_rule(monkeypatch):
+    table = "\n".join(f"Dish {i}  {i * 10} portions" for i in range(1, 9))
+    monkeypatch.setitem(RULES, "tables", [{"name": "Menu", "first_line": 6, "last_line": 13, "must": True, "reject_line": 2}])
+    rules = tender_ai.TenderAI(FakeClient({})).parse_master_bid(CATERING + "--- PAGE 3 ---\n" + table)["rules"]
+    rows = [r for r in rules if r["name"].startswith("Dish")]
+    assert [r["quote"] for r in rows] == table.split("\n")
+    assert all(r["reject"] and r["page"] == 3 and r["type"] == "Specification" for r in rows)
+
+
+def test_pages_that_the_ai_passed_over_are_named():
+    text = CATERING + "--- PAGE 3 ---\nThe kitchen needs a fire certificate."
+    assert tender_ai.TenderAI(FakeClient({})).parse_master_bid(text)["pages_without_rules"] == [3]
+
+
+def test_vendor_that_shows_proof_is_responsive():
+    result = audit(OFFER, GOOD)
+    assert not result.disqualified and not result.review_flags
+    assert result.document_checklist["FSSAI licence"]["page"] == 1
+    assert result.pqc[0].provided == "650" and result.pqc[0].page == 2
+    assert result.score == 75  # three of four; the tasting menu is only desirable
+
+
+def test_missing_paper_disqualifies_only_if_the_tender_says_so():
+    checks = {k: v for k, v in GOOD.items() if k != "FSSAI licence"}
+    assert audit(OFFER, checks).disqualified
+    result = audit(OFFER, checks, edit=lambda rules: rules[0].update(reject=False))
+    assert not result.disqualified
+    assert [f.title for f in result.review_flags] == ["FSSAI licence"]
+
+
+def test_unreadable_page_prevents_disqualification():
+    checks = {k: v for k, v in GOOD.items() if k != "FSSAI licence"}
+    result = audit(OFFER + "--- PAGE 3 ---\n[Page could not be read]", checks)
+    assert not result.disqualified
+    assert "offer.pdf, page 3" in result.review_flags[0].finding
+
+
+def test_signed_copy_of_the_tender_proves_nothing():
+    copy = "--- PAGE 1 ---\nKitchen staff must be vaccinated.\n" + OFFER.replace("Kitchen staff vaccinated: Yes", "")
+    result = audit(copy, {**GOOD, "Vaccinated staff": {"result": "meets", "value": "Yes", "at": "must be vaccinated"}})
+    assert result.mandatory_specs[0].status == "lacking"
+
+
+@pytest.mark.parametrize("answer", [
+    {"result": "meets", "value": "900 meals", "at": "650 meals"},  # number that is not on the page
+    {"result": "meets", "value": "", "number": 65, "at": "650 meals"},  # its own number does not reach the limit
+    {"result": "not_applicable", "why": "small firm", "at": "650 meals"},  # exception that the tender does not give
+])
+def test_doubtful_answers_go_to_a_person(answer):
+    result = audit(OFFER, {**GOOD, "Meals a day": answer})
+    assert not result.pqc[0].passed and not result.disqualified
+    assert [f.title for f in result.review_flags] == ["Meals a day"]
+
+
+def test_long_answer_is_asked_again_in_smaller_parts():
+    client = FakeClient(GOOD)
+    ask, first = client.ask, []
+
+    def cut_off_once(step, system, question):
+        if system == tender_ai.CHECK_PROMPT and not first:
+            first.append(step)
+            raise AnswerCutOff()
+        return ask(step, system, question)
+
+    client.ask = cut_off_once
+    engine = tender_ai.TenderAI(client)
+    result = engine.analyze_vendor("Annapurna", {"offer.pdf": OFFER}, {}, engine.parse_master_bid(CATERING))
+    assert result.score == 75
+
+
+def test_edited_table_is_what_vendors_are_judged_by():
+    rules = tender_ai.TenderAI(FakeClient({})).parse_master_bid(CATERING)["rules"]
+    rows = [{"#": 2, "Rule": "Meals a day", "What the tender asks": "At least 500 meals a day", "Type": "Eligibility",
+             "Must have": True, "Rejects the bid": True},
+            {"#": None, "Rule": "Fire certificate", "Type": "Document", "Must have": None}, {"#": None, "Rule": None}]
+    changed, added = tender_ai.edited_rules(rows, rules)
+    assert changed["reject"] and changed["number"] is None  # the limit of 400 no longer holds
+    assert added["name"] == "Fire certificate" and added["must"] and not added["reject"]
+
+
+def test_personal_numbers_are_hidden():
+    text = ai_client.hide_personal_numbers("PAN ABCDE1234F, GST 27ABCDE1234F1Z5, a@b.com, 9876543210, order of 33,55,000")
+    assert text == "PAN [PAN], GST [GSTIN], [EMAIL], [PHONE], order of 33,55,000"
+
+
+class Ollama(BaseHTTPRequestHandler):
+    requests = []
+
+    def _reply(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self._reply({"models": [{"name": "llama3.1:8b"}]})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.requests.append(body)
+        self._reply({"message": {"content": '{"ok": 1}'}, "done_reason": "stop", "prompt_eval_count": 9, "eval_count": 3})
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def ollama():
+    server = HTTPServer(("127.0.0.1", 0), Ollama)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+def test_local_model_gets_room_for_the_question_and_the_log_names_it(ollama):
+    assert ai_client.ollama_models(ollama) == ["llama3.1:8b"]
+    client = AIClient(ai_client.OLLAMA, "llama3.1:8b", base_url=ollama)
+    assert client.ask("Read the rules", "system", "secret question") == {"ok": 1}
+    client.ask("Read the rules", "system", "secret question")
+    assert Ollama.requests[-1]["options"]["num_ctx"] >= 8192
+    first, second = client.log.of_kind("ai")
+    assert (first["provider"], first["model"], first["tokens_in"]) == (ai_client.OLLAMA, "llama3.1:8b", 9)
+    assert second["reused"]
+    assert "secret" not in run_log.as_text(client.log.events) + run_log.as_csv(run_log.ai_rows(client.log.events))
+
+
+def test_local_model_that_is_off_never_falls_back_to_the_cloud(monkeypatch):
+    asked = []
+    real = ai_client.urllib.request.urlopen
+    monkeypatch.setattr(ai_client.urllib.request, "urlopen", lambda r, **k: (asked.append(r.full_url), real(r, **k))[1])
+    with pytest.raises(AIError):
+        AIClient(ai_client.OLLAMA, "llama3.1:8b", base_url="http://127.0.0.1:9").ask("Step", "s", "q")
+    assert asked == ["http://127.0.0.1:9/api/chat"]
+
+
+def test_app_reads_rules_checks_vendors_and_shows_the_log(monkeypatch, tmp_path):
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ARGUS_PUBLIC_DEMO", raising=False)
+    monkeypatch.setattr(ai_client, "ollama_models", lambda *a, **k: ["llama3.1:8b"])
+    fake = FakeClient(GOOD)
+
+    def ask(self, step, system, question):
+        self.log.add("ai", step=step, provider=self.provider, model=self.model, seconds=1.0, tries=1)
+        return fake.ask(step, system, question)
+
+    monkeypatch.setattr(AIClient, "ask", ask)
+    app = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "tender_audit_platform.py"), default_timeout=60)
+    app.query_params["page"] = "audit"
+    app.session_state["engine_mode"] = "Local Llama RAG (Ollama)"
+    app.run()
+    app.session_state["bid_text"] = CATERING
+    app.session_state["vendor_files"] = {"Annapurna": {"offer.pdf": OFFER}}
+    app.session_state["pipeline_stage"] = "rules_review"
+    app.run()
+    assert not app.exception
+    assert len(app.session_state["bid"]["rules"]) == 4
+    next(b for b in app.button if "Confirm Rules" in b.label).click()
+    app.run()
+    assert not app.exception
+    result, = app.session_state["results"]
+    assert result.name == "Annapurna" and result.score == 75
+    assert next(m for m in app.metric if m.label == "AI requests").value == "4"

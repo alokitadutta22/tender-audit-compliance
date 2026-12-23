@@ -46,6 +46,9 @@ try:
 except Exception:
     HAS_ANTHROPIC = False
 
+# Files are read side by side, so each Tesseract gets one core. By default each takes all of them, which is far slower.
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
 try:
     import pytesseract  # type: ignore
     import os
@@ -367,8 +370,45 @@ import threading
 _PDFIUM_LOCK = threading.Lock()
 
 
-def perform_ocr_on_page(page) -> str:
-    """Attempts to run OCR on a pdfplumber page using pytesseract or easyocr."""
+def ocr_page(page, stats: Dict[str, Any]) -> str:
+    """Runs OCR on a page that has no text of its own, and notes in stats what it took."""
+    entry = {"page": page.page_number, "engine": "none installed", "seconds": 0.0, "chars": 0}
+    started = time.time()
+    text = perform_ocr_on_page(page, entry)
+    entry.update(seconds=time.time() - started, chars=len(text))
+    stats.setdefault("ocr", []).append(entry)
+    if text:
+        return text + "\n[OCR Fallback Content]"
+    return "[Blank page]" if entry["engine"] == "blank" else "[Page could not be read]"
+
+
+SHORT_PAGE = 200  # characters; less than this can be only a stamp or a page number on top of a scan
+
+
+def add_ocr(page, text: str, stats: Dict[str, Any]) -> str:
+    """Adds the text of a scan to a page whose own text is missing, or is only a stamp on top of the scan."""
+    length = len(text.strip())
+    if length < 10:
+        return ocr_page(page, stats)
+    if length >= SHORT_PAGE:
+        return text
+    covered = max((im["width"] * im["height"] for im in page.images), default=0)
+    if covered < 0.5 * page.width * page.height:
+        return text
+    scanned = ocr_page(page, stats)
+    return text if scanned == "[Blank page]" else f"{text}\n{scanned}"
+
+
+def _is_blank(image) -> bool:
+    """True if a page has almost no ink. A signature or a stamp covers more than this."""
+    grey = image.convert("L")
+    dark = sum(grey.histogram()[:160])
+    return dark < 0.0004 * grey.width * grey.height
+
+
+def perform_ocr_on_page(page, entry: Optional[Dict[str, Any]] = None) -> str:
+    """Attempts to run OCR on a pdfplumber page using pytesseract or easyocr. entry records which one read it."""
+    entry = {} if entry is None else entry
     write_engine_log(f"[OCR Diagnostic] perform_ocr_on_page started. HAS_PYTESSERACT={HAS_PYTESSERACT}, HAS_EASYOCR={HAS_EASYOCR}")
     if not (HAS_PYTESSERACT or HAS_EASYOCR):
         write_engine_log("OCR skipped: pytesseract and easyocr not available.")
@@ -382,13 +422,18 @@ def perform_ocr_on_page(page) -> str:
         with _PDFIUM_LOCK:
             im = page.to_image(resolution=150)
             pil_img = im.original
-        
+        if _is_blank(pil_img):
+            entry["engine"] = "blank"
+            write_engine_log(f"[OCR] Page {page_num} is blank.")
+            return ""
+
         # 1. Try pytesseract first
         if HAS_PYTESSERACT:
             try:
                 import pytesseract
+                entry["engine"] = "Tesseract"
                 write_engine_log(f"[OCR] Trying pytesseract on Page {page_num}...")
-                text = pytesseract.image_to_string(pil_img)
+                text = pytesseract.image_to_string(pil_img, timeout=120)
                 clean_text = text.strip()
                 alnum_count = sum(1 for c in clean_text if c.isalnum())
                 
@@ -424,6 +469,7 @@ def perform_ocr_on_page(page) -> str:
             try:
                 import easyocr
                 import numpy as np
+                entry["engine"] = "EasyOCR"
                 write_engine_log(f"[OCR] Trying easyocr on Page {page_num} (weights will download on first run)...")
                 global _EASYOCR_READER
                 if '_EASYOCR_READER' not in globals():
@@ -447,8 +493,10 @@ def perform_ocr_on_page(page) -> str:
     return ""
 
 
-def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_tables: bool = True) -> Tuple[str, Optional[str]]:
-    """Extract text from raw PDF bytes using pdfplumber (primary) or pypdf (fallback)."""
+def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_tables: bool = True,
+                                stats: Optional[Dict[str, Any]] = None) -> Tuple[str, Optional[str]]:
+    """Extract text from raw PDF bytes using pdfplumber (primary) or pypdf (fallback). stats records how it was read."""
+    stats = {} if stats is None else stats
     # Sanitize PDF bytes by stripping any leading junk bytes before '%PDF' marker
     if data:
         idx = data.find(b'%PDF')
@@ -464,25 +512,21 @@ def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_ta
         write_engine_log("[PDF Reader] FAST-PATH: Selecting pypdf reader (no tables requested)")
         try:
             reader = PdfReader(io.BytesIO(data))
-            pages = []
-            for i, p in enumerate(reader.pages, start=1):
-                ptext = p.extract_text() or ""
-                # If page is empty, check for OCR fallback
-                if len(ptext.strip()) < 10 and enable_ocr:
-                    if HAS_PDFPLUMBER:
-                        try:
-                            with pdfplumber.open(io.BytesIO(data)) as pdf:
-                                if len(pdf.pages) >= i:
-                                    write_engine_log(f"[OCR] Page {i} has empty text. Triggering OCR fallback...")
-                                    ocr_text = perform_ocr_on_page(pdf.pages[i-1])
-                                    if ocr_text:
-                                        ptext = ocr_text + "\n[OCR Fallback Content]"
-                        except Exception as e_ocr:
-                            write_engine_log(f"[OCR ERROR] Failed to run OCR on page {i}: {e_ocr}")
-                pages.append(f"--- PAGE {i} ---\n{ptext}")
+            texts = [p.extract_text() or "" for p in reader.pages]
+            short = [i for i, t in enumerate(texts) if len(t.strip()) < SHORT_PAGE]
+            if short and enable_ocr and HAS_PDFPLUMBER:
+                try:
+                    with pdfplumber.open(io.BytesIO(data)) as pdf:
+                        for i in short:
+                            if i < len(pdf.pages):
+                                texts[i] = add_ocr(pdf.pages[i], texts[i], stats)
+                except Exception as e_ocr:
+                    write_engine_log(f"[OCR ERROR] Failed to run OCR: {e_ocr}")
+            pages = [f"--- PAGE {i} ---\n{t}" for i, t in enumerate(texts, start=1)]
             text = "\f".join(pages).strip()
             if text:
                 write_engine_log(f"[PDF Reader] FAST-PATH: pypdf successfully parsed {len(reader.pages)} pages")
+                stats.update(reader="pypdf (fast)", pages=len(pages))
                 return text, None
         except Exception as exc:
             write_engine_log(f"[PDF Reader ERROR] pypdf fast-path failed: {exc}")
@@ -499,14 +543,9 @@ def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_ta
                         # Keep the gaps between columns, so that parameter and value can be told apart.
                         ptext = "\n".join(l.rstrip() for l in page.extract_text(layout=True).split("\n") if l.strip())
                     
-                    # If page has no text, try OCR fallback
-                    if len(ptext.strip()) < 10:
-                        if enable_ocr and (HAS_PYTESSERACT or HAS_EASYOCR):
-                            write_engine_log(f"[OCR] Page {i} has empty text. Triggering OCR fallback...")
-                            ocr_text = perform_ocr_on_page(page)
-                            if ocr_text:
-                                ptext = ocr_text + "\n[OCR Fallback Content]"
-                    
+                    if enable_ocr:
+                        ptext = add_ocr(page, ptext, stats)
+
                     md_tables = []
                     if extract_tables and (page.lines or page.rects):
                         tables = page.extract_tables()
@@ -524,6 +563,7 @@ def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_ta
                 text = "\f".join(pages).strip()
             if text:
                 write_engine_log(f"[PDF Reader] pdfplumber successfully parsed {len(pages)} pages")
+                stats.update(reader="pdfplumber (tables)", pages=len(pages))
                 return text, None
         except Exception as exc:
             write_engine_log(f"[PDF Reader ERROR] pdfplumber failed: {exc}")
@@ -540,6 +580,7 @@ def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_ta
                 pages.append(f"--- PAGE {i} ---\n{ptext}")
             text = "\f".join(pages).strip()
             if text:
+                stats.update(reader="pypdf (fallback)", pages=len(pages))
                 return text, None
         except Exception as exc:
             write_engine_log(f"[PDF Reader ERROR] pypdf fallback failed: {exc}")
@@ -567,8 +608,18 @@ def is_valid_bid_document(text: str) -> bool:
     return False
 
 
-def read_uploaded_file(uploaded, enable_ocr: bool = False, extract_tables: bool = True) -> Tuple[str, Optional[str]]:
-    """Read a Streamlit UploadedFile into text, dispatching by extension."""
+def read_uploaded_file(uploaded, enable_ocr: bool = False, extract_tables: bool = True,
+                       stats: Optional[Dict[str, Any]] = None) -> Tuple[str, Optional[str]]:
+    """Read a Streamlit UploadedFile into text. stats is filled with how it was read and how long it took."""
+    stats = {} if stats is None else stats
+    started = time.time()
+    text, error = _read_uploaded_file(uploaded, enable_ocr, extract_tables, stats)
+    stats.update(seconds=time.time() - started, chars=len(text), error=error)
+    return text, error
+
+
+def _read_uploaded_file(uploaded, enable_ocr: bool, extract_tables: bool, stats: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    stats.update(reader="plain text", pages=1)
     name = (getattr(uploaded, "name", "") or "").lower()
     try:
         data = uploaded.getvalue()
@@ -586,7 +637,7 @@ def read_uploaded_file(uploaded, enable_ocr: bool = False, extract_tables: bool 
             ])
             if not is_spec_file:
                 extract_tables = False
-        return extract_text_from_pdf_bytes(data, enable_ocr=enable_ocr, extract_tables=extract_tables)
+        return extract_text_from_pdf_bytes(data, enable_ocr=enable_ocr, extract_tables=extract_tables, stats=stats)
     if name.endswith((".txt", ".csv", ".md")):
         try:
             return data.decode("utf-8", errors="replace"), None

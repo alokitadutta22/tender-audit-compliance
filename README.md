@@ -271,6 +271,7 @@ tender-audit-compliance/
 ├── tender_audit_platform.py         # Main interactive Streamlit application
 ├── audit_engine.py                  # Deterministic compliance rules engine & gates
 ├── rag_engine.py                    # Hybrid RAG, ParentDocumentRetriever, HyDE, Reranker
+├── tender_ai.py                     # Audit of any tender: the AI reads the rules, code checks the proof
 ├── ui_styles.py                     # Custom CSS, glassmorphic UI cards, KPI metrics
 ├── requirements.txt                 # Project dependencies
 ├── run.bat                          # Quick-launch Windows executable script
@@ -312,7 +313,22 @@ streamlit run tender_audit_platform.py
 ```
 Or simply double-click **`run.bat`** on Windows.
 
-### 4. Public Demo
+### 4. Any Tender, With No Built-In Rules
+
+Choose an AI mode (Ollama, Groq or Gemini) and leave **Where the rules come from** on **Only from this tender**. Then:
+
+1. **The AI reads the whole tender**, part by part, and lists what bidders must be, submit and offer. Every line it gets has a number and it answers with line numbers, so each rule carries the tender's own words and page.
+2. **You correct the list.** The rules page names what to double-check: numbers that are not on the cited lines, and pages where the AI found nothing. Two runs, or two models, can give slightly different lists, so this step matters.
+3. **The AI checks each vendor** against that list. Code accepts an answer only if it points to the vendor's own words. A signed copy of the tender proves nothing.
+4. **Only a rule ticked "Rejects the bid" can disqualify**, and never because of a page that could not be read. Everything else that is not met is flagged for a person.
+
+The **Run Log** at the bottom of the page shows how each file was read, how many scanned pages OCR could read and how long it took, and every AI request with its model, time, tokens and errors. It holds no document text and no keys.
+
+**Local model:** install [Ollama](https://ollama.com), run `ollama pull llama3.1:8b`, and choose *Local Llama RAG (Ollama)*. The list shows the models you have installed. Nothing leaves your computer in this mode. In the cloud modes, PAN, GST, phone, email and account numbers are hidden before a page is sent.
+
+**Code:** `tender_ai.py` (rules and checks), `ai_client.py` (Ollama, Groq, Gemini), `run_log.py` (the log).
+
+### 5. Public Demo
 
 `demo/streamlit_app.py` starts a version that is safe to share as a link. It uses the deterministic engine only, saves nothing, keeps each visitor's work separate, and has no access to folders on the server.
 
