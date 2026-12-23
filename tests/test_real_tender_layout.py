@@ -114,6 +114,7 @@ def test_repeating_the_requirement_is_not_an_answer():
     assert tender_parsing.is_only_the_requirement(row, "Pixel Pitch 1.5 mm")
     assert tender_parsing.is_only_the_requirement(row, "l1.5mm")  # a scanning error, not an answer
     assert not tender_parsing.is_only_the_requirement(row, "1.5 mm YES (Pg 8)")
+    assert tender_parsing.is_only_the_requirement(row, "Frame, Manual", "Included: Frame, Manual, Cable")
     assert not tender_parsing.is_only_the_requirement(row, "1.2 mm")
 
 

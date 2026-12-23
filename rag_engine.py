@@ -2019,7 +2019,7 @@ class LocalRAGAuditEngine(AuditEngine):
                             for answer, (spec, idx) in zip(answers, unread):
                                 # Models tend to repeat the buyer's requirement as if it were the vendor's answer.
                                 if answer.status != "lacking" and not tender_parsing.is_only_the_requirement(
-                                        spec["row"], answer.provided):
+                                        spec["row"], answer.provided, self.bid_text):
                                     mand_specs_results[idx] = answer
                                     read_by_ai += 1
                     else:
