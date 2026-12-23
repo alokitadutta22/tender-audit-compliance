@@ -779,7 +779,7 @@ SPEC_LIBRARY = [
     {
         "key": "brightness",
         "label": "Display Brightness",
-        "bid_kw": ["brightness", "nits"],
+        "bid_kw": ["brightness", " nits"],
         "bid_value_re": r"(\d+)\s*nits",
         "vendor_kw": ["brightness", "nits"],
         "vendor_value_re": r"(\d+)\s*nits",
@@ -1911,9 +1911,9 @@ class AuditEngine:
         best_val = None
         best_pos = None
         patterns = [
-            r"(?i)(?:annual\s*turnover|average\s*turnover|yearly\s*turnover|revenue|gross\s*receipts?)\D{0,50}?([\d,]+(?:\.\d+)?)\s*(?:crore|lakhs?|lakh|cr\.?|lacs?|million|billion)?",
-            r"(?i)turnover\s*[:\-]\s*(?:rs\.?\s*|inr\s*)?([\d,]+(?:\.\d+)?)\s*(?:crore|lakhs?|lakh|cr\.?|lacs?|million|billion)?",
-            r"(?i)(?:rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(?:crore|lakhs?|lakh|cr\.?|lacs?|million|billion)"
+            r"(?i)(?:annual\s*turnover|average\s*turnover|yearly\s*turnover|revenue|gross\s*receipts?)\D{0,50}?([\d,]+(?:\.\d+)?)\s*(crore|lakhs?|lakh|cr\.?|lacs?|million|billion)?",
+            r"(?i)turnover\s*[:\-]\s*(?:rs\.?\s*|inr\s*)?([\d,]+(?:\.\d+)?)\s*(crore|lakhs?|lakh|cr\.?|lacs?|million|billion)?",
+            r"(?i)(?:rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(crore|lakhs?|lakh|cr\.?|lacs?|million|billion)"
         ]
         for pat in patterns:
             for m in re.finditer(pat, text):

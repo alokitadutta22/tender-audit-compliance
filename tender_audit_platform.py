@@ -79,6 +79,12 @@ from ui_styles import (
     custom_spinner
 )
 
+# Set by demo/streamlit_app.py for the public link, where strangers share one server:
+# no saved work, no uploads kept on disk, no access to server folders, no AI modes.
+PUBLIC_DEMO = os.environ.get("ARGUS_PUBLIC_DEMO") == "1"
+
+DETERMINISTIC_MODE = "Deterministic Base Engine (Zero-AI / Fast)"
+
 # Inject the loading screen at startup
 # inject_custom_loading_screen()
 
@@ -251,6 +257,8 @@ def deserialize_audit_cache(serialized: Dict[str, Dict[str, Any]]) -> Dict[str, 
 
 
 def save_state_to_disk() -> None:
+    if PUBLIC_DEMO:
+        return
     ss = st.session_state
     try:
         data = {
@@ -285,6 +293,8 @@ def save_state_to_disk() -> None:
         st.error(f"Cache Save Error: {err_str}")
 
 def load_state_from_disk() -> bool:
+    if PUBLIC_DEMO:
+        return False
     ss = st.session_state
     if not os.path.exists(CACHE_FILE):
         return False
@@ -356,57 +366,71 @@ def generate_dynamic_demo_bidders(bid: Dict[str, Any]) -> Dict[str, Dict[str, st
         
     mand_specs = bid.get("mandatory_specs", [])
     pref_specs = bid.get("preferred_specs", [])
-    
+    pqc = {c["key"]: c.get("threshold") for c in bid.get("pqc", [])}
+    years = int(pqc.get("experience") or 3)
+    turnover = float(pqc.get("turnover") or 5)
+
+    def spec_line(s: Dict[str, Any], factor: float = 1.0) -> str:
+        """One datasheet line. factor scales the tender's number, so below 1 misses a minimum."""
+        value, unit = s.get("required_value"), s.get("unit", "")
+        if s.get("op") == "gt_bonus":
+            return f"- {s['label']}: {int(s.get('baseline', 36) * 5 / 3)} {unit}\n"
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"- {s['label']}: Provided. {'' if isinstance(value, bool) or value is None else value}\n"
+        number = f"{value * factor:g}"
+        return f"- {s['label']}: {number} x 1G/10G ports\n" if unit == "ports" else f"- {s['label']}: {number} {unit}\n"
+
+    def maf(vendor: str) -> str:
+        return (
+            f"OEM LETTERHEAD: Manufacturer's Authorization Form (MAF)\nTender No. {tender_id}\nDate: 12/01/2026\n"
+            f"We hereby authorize M/s {vendor} to bid, supply and support our products, with full OEM warranty "
+            "and technical support for the duration of the contract.\n"
+            "Signed and stamped, Authorized Signatory (OEM)."
+        )
+
+    def declarations(vendor: str, pan: str, gstin: str, local_content: int) -> str:
+        return (
+            f"Annexure-I Bidder Details: M/s {vendor}. PAN Card No. {pan}. GST Registration, GSTIN {gstin}.\n"
+            "Annexure-III Bid Security Declaration: We declare that we will be suspended if we withdraw or modify our bid.\n"
+            "Annexure-IV Insolvency Declaration: We declare that we are not undergoing insolvency or bankruptcy proceedings.\n"
+            "Annexure-V Blacklisting Declaration: We declare that we are not blacklisted or holiday listed.\n"
+            f"Annexure-X Local Content Certificate: Minimum local content is {local_content}%."
+        )
+
+    def gem_profile(vendor: str) -> str:
+        return f"Government e-Marketplace (GeM)\nGeM Registration Certificate / Seller Profile\nSeller: M/s {vendor}. Status: Active."
+
+    def balance_sheet(vendor: str, amount: float) -> str:
+        return (
+            f"AUDITED BALANCE SHEET AND PROFIT & LOSS STATEMENT\nM/s {vendor}\n"
+            f"Average annual turnover, last three financial years: INR {amount:g} Crore.\nAudited by a Chartered Accountant."
+        )
+
     # 1. Delta Systems (Fully Compliant)
-    delta_maf = f"OEM Manufacturer's Authorization Form (MAF) for Tender {tender_id}.\nWe hereby authorize M/s Delta Systems to bid, supply and support our products for the duration of the contract."
-    
-    delta_specs = f"TECHNICAL COMPLIANCE DATASHEET — DELTA SYSTEMS\nProposed Model: DS-Premium-Compliant-Model\n"
-    for s in mand_specs:
-        req_val = s.get("required_value", "Compliant")
-        delta_specs += f"- {s['label']}: Proposed compliant value meeting {req_val} {s.get('unit', '')}\n"
-    for s in pref_specs:
-        req_val = s.get("required_value", "Compliant")
-        delta_specs += f"- {s['label']}: Proposed compliant value meeting {req_val} {s.get('unit', '')}\n"
-        
-    delta_exp = f"COMPLETED WORK ORDERS & CERTIFICATES\n"
-    delta_exp += f"Order 1: Supply to IOCL of similar equipment. Value: INR 45 Lakhs. Completed successfully.\n"
-    delta_exp += f"Order 2: Supply to ONGC. Value: INR 35 Lakhs. Completed successfully.\n"
-    delta_exp += f"Order 3: Supply to BHEL. Value: INR 25 Lakhs. Completed successfully.\n"
-    
-    delta_decl = (
-        "Annexure-I Bidder Details: PAN AAACT9901M, GSTIN 27AAACT9901M1Z5, SAP Code 500192.\n"
-        "Annexure-III Bid Security Declaration: We declare that we will be suspended if we withdraw or modify our bid.\n"
-        "Annexure-IV Insolvency Declaration: We declare that we are not undergoing insolvency or bankruptcy proceedings.\n"
-        "Annexure-V Blacklisting Declaration: We declare that we are not blacklisted or holiday listed.\n"
-        "Annexure-X Local Content Certificate: Minimum local content is 55%."
+    delta_specs = "TECHNICAL COMPLIANCE DATASHEET — DELTA SYSTEMS\nProposed Model: DS-Premium-Compliant-Model\n"
+    # 5/3 of the minimum warranty (60 months for 36) also earns the extended warranty points.
+    delta_specs += "".join(spec_line(s, 5 / 3 if s.get("key") == "warranty" else 1.0) for s in mand_specs + pref_specs)
+    delta_exp = (
+        "COMPLETED WORK ORDERS & EXPERIENCE CERTIFICATES\n"
+        f"The bidder has {years + 4} years of experience in supply and commissioning of similar equipment.\n"
+        "Order 1: Supply to IOCL of similar equipment. Value: INR 45 Lakhs. Completed successfully.\n"
+        "Order 2: Supply to ONGC. Value: INR 35 Lakhs. Completed successfully.\n"
+        "Order 3: Supply to BHEL. Value: INR 25 Lakhs. Completed successfully.\n"
     )
-    
-    # 2. Vibrant IT (Partially Compliant)
-    vibrant_maf = f"OEM Authorization Letter for Tender {tender_id}.\nWe authorize M/s Vibrant IT to quote and support our hardware solutions."
-    
-    vibrant_specs = f"TECHNICAL DATASHEET — VIBRANT IT\nProposed Model: VIT-Standard-Model\n"
-    # Fails first spec parameter slightly to test less-compliant scoring logic
-    for i, s in enumerate(mand_specs):
-        if i == 0 and s.get("op") in ("gte", "lte"):
-            vibrant_specs += f"- {s['label']}: Proposed value fails to meet the requirement (offering non-compliant variant)\n"
-        else:
-            req_val = s.get("required_value", "Compliant")
-            vibrant_specs += f"- {s['label']}: Proposed compliant value meeting {req_val} {s.get('unit', '')}\n"
-    for s in pref_specs:
-        req_val = s.get("required_value", "Compliant")
-        vibrant_specs += f"- {s['label']}: Proposed compliant value meeting {req_val} {s.get('unit', '')}\n"
-        
-    vibrant_exp = f"COMPLETED CONTRACTS\n"
-    vibrant_exp += f"Order 1: Supply of similar systems to GAIL. Value: INR 38.5 Lakhs. Completed successfully.\n"
-    
-    vibrant_decl = (
-        "Annexure-I Bidder Details: PAN AAABT1102K, GSTIN 27AAABT1102K1Z9.\n"
-        "Annexure-III Bid Security Declaration: We declare that we will be suspended if we withdraw or modify our bid.\n"
-        "Annexure-IV Insolvency Declaration: We declare that we are not undergoing insolvency or bankruptcy proceedings.\n"
-        "Annexure-V Blacklisting Declaration: We declare that we are not blacklisted.\n"
-        "Annexure-X Local Content Certificate: Minimum local content is 60%."
+
+    # 2. Vibrant IT (Eligible, but misses one minimum and offers fewer preferred features)
+    missed = next((s for s in mand_specs
+                   if s.get("op") == "gte" and isinstance(s.get("required_value"), (int, float))
+                   and not isinstance(s.get("required_value"), bool)), None)
+    vibrant_specs = "TECHNICAL DATASHEET — VIBRANT IT\nProposed Model: VIT-Standard-Model\n"
+    vibrant_specs += "".join(spec_line(s, 0.75 if s is missed else 1.0) for s in mand_specs)
+    vibrant_specs += "".join(spec_line(s) for s in pref_specs[:2])
+    vibrant_exp = (
+        "COMPLETED CONTRACTS & EXPERIENCE\n"
+        f"The bidder has {years + 1} years of experience in supply of similar systems.\n"
+        "Order 1: Supply of similar systems to GAIL. Value: INR 38.5 Lakhs. Completed successfully.\n"
     )
-    
+
     # 3. Cyber Infosys (Non-Compliant)
     cyber_maf = f"OEM Letterhead: We authorize M/s Cyber Infosys to supply computer accessories for Tender {tender_id}."
     
@@ -420,16 +444,20 @@ def generate_dynamic_demo_bidders(bid: Dict[str, Any]) -> Dict[str, Dict[str, st
     
     return {
         "Delta Systems": {
-            "maf.pdf": delta_maf,
+            "maf.pdf": maf("Delta Systems"),
             "datasheet.pdf": delta_specs,
             "experience.pdf": delta_exp,
-            "declarations.pdf": delta_decl
+            "declarations.pdf": declarations("Delta Systems", "AAACT9901M", "27AAACT9901M1Z5", 55),
+            "gem_registration.pdf": gem_profile("Delta Systems"),
+            "balance_sheet.pdf": balance_sheet("Delta Systems", round(turnover * 2.4, 1))
         },
         "Vibrant IT": {
-            "maf.pdf": vibrant_maf,
+            "maf.pdf": maf("Vibrant IT"),
             "datasheet.pdf": vibrant_specs,
             "experience.pdf": vibrant_exp,
-            "declarations.pdf": vibrant_decl
+            "declarations.pdf": declarations("Vibrant IT", "AAABT1102K", "27AAABT1102K1Z9", 60),
+            "gem_registration.pdf": gem_profile("Vibrant IT"),
+            "balance_sheet.pdf": balance_sheet("Vibrant IT", round(turnover * 1.4, 1))
         },
         "Cyber Infosys": {
             "maf.pdf": cyber_maf,
@@ -481,6 +509,20 @@ def reset_all() -> None:
         except Exception:
             pass
     init_state()
+
+def save_upload(uploaded_file: Any) -> Optional[str]:
+    """Keeps an uploaded file on disk for the page viewer. Returns None if it was not kept."""
+    if PUBLIC_DEMO:
+        return None
+    try:
+        os.makedirs(".sentinel_cache_files", exist_ok=True)
+        path = os.path.join(".sentinel_cache_files", uploaded_file.name)
+        with open(path, "wb") as fp:
+            fp.write(uploaded_file.getvalue())
+        return path
+    except Exception:
+        return None
+
 
 def get_vendor_files_hash(files: Dict[str, str]) -> str:
     import hashlib
@@ -653,7 +695,8 @@ def run_audit(api_key: str, model: str) -> None:
         try:
             import os
             import re
-            if os.path.exists("audit_engine.log"):
+            # The log is shared by all visitors, so the public demo does not show it.
+            if not PUBLIC_DEMO and os.path.exists("audit_engine.log"):
                 with open("audit_engine.log", "r", encoding="utf-8") as lf:
                     for line in lf:
                         lower_line = line.lower()
@@ -1216,14 +1259,9 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                                         continue
                                     ss.bid_files[f.name] = text
                                     added = True
-                                    try:
-                                        os.makedirs(".sentinel_cache_files", exist_ok=True)
-                                        cache_path = os.path.join(".sentinel_cache_files", f.name)
-                                        with open(cache_path, "wb") as fp:
-                                            fp.write(f.getvalue())
+                                    cache_path = save_upload(f)
+                                    if cache_path:
                                         ss.setdefault("bid_paths", {})[f.name] = cache_path
-                                    except Exception:
-                                        pass
                                 elif err:
                                     st.error(f"Could not read BID {f.name}: {err}")
                         if added:
@@ -1320,15 +1358,17 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
             st.markdown('<div class="add-vendor-marker"></div>', unsafe_allow_html=True)
             add = st.form_submit_button("Add / Update Vendor", use_container_width=True)
             
-        st.markdown("""
+        scan, local_folder_path = False, ""
+        if not PUBLIC_DEMO:
+            st.markdown("""
         <div style="font-size: 11px; color: var(--muted); font-weight: 700; text-transform: uppercase; margin-top: 10px; margin-bottom: 5px; text-align: center;">
             ⚡ OR SCAN LOCAL FOLDER (Auto-Group Vendors)
         </div>
         """, unsafe_allow_html=True)
-        with st.form("scan_local_folder", clear_on_submit=False):
-            local_folder_path = st.text_input("Folder path on your PC", placeholder="e.g. C:\\Users\\aloki\\Downloads\\iocl bid files")
-            st.markdown('<div class="scan-folder-marker"></div>', unsafe_allow_html=True)
-            scan = st.form_submit_button("Scan & Load All Vendors", use_container_width=True)
+            with st.form("scan_local_folder", clear_on_submit=False):
+                local_folder_path = st.text_input("Folder path on your PC", placeholder="e.g. C:\\Users\\aloki\\Downloads\\iocl bid files")
+                st.markdown('<div class="scan-folder-marker"></div>', unsafe_allow_html=True)
+                scan = st.form_submit_button("Scan & Load All Vendors", use_container_width=True)
             
         st.markdown("""<style>
         .element-container:has(.scan-folder-marker) + .element-container button,
@@ -1540,14 +1580,9 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                         ss.vendor_files[target_vendor][f.name] = t
                         ss.vendor_errors[target_vendor][f.name] = e
                         
-                        try:
-                            os.makedirs(".sentinel_cache_files", exist_ok=True)
-                            cache_path = os.path.join(".sentinel_cache_files", f.name)
-                            with open(cache_path, "wb") as fp:
-                                fp.write(f.getvalue())
+                        cache_path = save_upload(f)
+                        if cache_path:
                             ss.setdefault("vendor_paths", {}).setdefault(target_vendor, {})[f.name] = cache_path
-                        except Exception:
-                            pass
                             
             ss.processed = False
             save_state_to_disk()
@@ -1601,11 +1636,15 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
         """, unsafe_allow_html=True)
         engine_mode = st.radio(
             "Audit Engine Mode",
-            ["Deterministic Base Engine (Zero-AI / Fast)", "Local Llama RAG (Ollama)", "Cloud RAG (Groq)", "Cloud RAG (Gemini)"],
+            [DETERMINISTIC_MODE] if PUBLIC_DEMO else
+            [DETERMINISTIC_MODE, "Local Llama RAG (Ollama)", "Cloud RAG (Groq)", "Cloud RAG (Gemini)"],
             index=0,
             key="engine_mode",
             help="Choose between the fast Zero-AI deterministic engine, local Ollama, Cloud Groq, or Cloud Gemini."
         )
+        if PUBLIC_DEMO:
+            st.caption("Public demo: the AI modes are switched off here. Nothing you upload is saved, "
+                       "but please don't upload confidential documents.")
         if engine_mode == "Local Llama RAG (Ollama)":
             st.text_input(
                 "Ollama API Endpoint",
@@ -3406,11 +3445,15 @@ def render_rules_review_page() -> None:
     """, unsafe_allow_html=True)
 
     # ── Console Top bar Stats (Matching Screenshot Top Block) ───────────────
-    engine_model = ss.get("ollama_model_name", "qwen2.5:7b")
-    if ss.get("engine_mode") == "Cloud RAG (Gemini)":
-        engine_model = ss.get("gemini_model_name", "gemini-flash-latest")
-    elif ss.get("engine_mode") == "Cloud RAG (Groq)":
-        engine_model = ss.get("groq_model_name", "llama-3.3-70b-versatile")
+    engine_mode = ss.get("engine_mode", DETERMINISTIC_MODE)
+    if engine_mode == "Cloud RAG (Gemini)":
+        engine_label = f"🤖 AI Mode ({ss.get('gemini_model_name', 'gemini-flash-latest')})"
+    elif engine_mode == "Cloud RAG (Groq)":
+        engine_label = f"🤖 AI Mode ({ss.get('groq_model_name', 'llama-3.3-70b-versatile')})"
+    elif engine_mode == "Local Llama RAG (Ollama)":
+        engine_label = f"🤖 AI Mode ({ss.get('ollama_model_name', 'qwen2.5:7b')})"
+    else:
+        engine_label = "📐 Deterministic (no AI)"
 
     st.markdown(f"""
     <div style="background: linear-gradient(135deg, rgba(233,240,86,0.06) 0%, rgba(233,240,86,0.02) 100%);
@@ -3435,7 +3478,7 @@ def render_rules_review_page() -> None:
             </div>
             <div>
                 <div style="font-size:10px; color:rgba(199,211,234,0.5); font-weight:700; text-transform:uppercase;">Analysis Engine</div>
-                <div style="font-size:13px; font-weight:800; color:#38BDF8; font-family:monospace; margin-top:4px;">🤖 AI Mode ({engine_model})</div>
+                <div style="font-size:13px; font-weight:800; color:#38BDF8; font-family:monospace; margin-top:4px;">{engine_label}</div>
             </div>
         </div>
     </div>

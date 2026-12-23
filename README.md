@@ -312,6 +312,12 @@ streamlit run tender_audit_platform.py
 ```
 Or simply double-click **`run.bat`** on Windows.
 
+### 4. Public Demo
+
+`demo/streamlit_app.py` starts a version that is safe to share as a link. It uses the deterministic engine only, saves nothing, keeps each visitor's work separate, and has no access to folders on the server.
+
+To host it for free on [Streamlit Community Cloud](https://share.streamlit.io): **Create app**, pick this repository and the `main` branch, and set the file path to `demo/streamlit_app.py`. No keys or database are needed. To try it locally: `streamlit run demo/streamlit_app.py`.
+
 ---
 
 ## 📊 Evaluation & Audit Matrix

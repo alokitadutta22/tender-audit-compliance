@@ -678,7 +678,12 @@ def get_base64_image(path: str) -> str:
     """Read a local image and return its base64 string representation."""
     try:
         with open(path, "rb") as f:
-            return base64.b64encode(f.read()).decode()
+            data = f.read()
+        # A clone without Git LFS has a short text pointer here instead of the picture.
+        if data.startswith(b"version https://git-lfs"):
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_fallback.png"), "rb") as f:
+                data = f.read()
+        return base64.b64encode(data).decode()
     except Exception:
         return ""
 
