@@ -16,6 +16,8 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from ai_models import GEMINI_MODELS, GROQ_MODELS
+
 # Import core audit engine classes & constants
 from audit_engine import (
     AuditEngine,
@@ -221,7 +223,7 @@ class GeminiEmbeddings(Embeddings):
 
 class GeminiChatModel(SimpleChatModel):
     api_key: str
-    model_name: str = "gemini-1.5-flash"
+    model_name: str = GEMINI_MODELS[0]
 
     @property
     def _llm_type(self) -> str:
@@ -302,7 +304,7 @@ class GeminiChatModel(SimpleChatModel):
 
 class GroqChatModel(SimpleChatModel):
     api_key: str
-    model_name: str = "llama-3.3-70b-versatile"
+    model_name: str = GROQ_MODELS[0]
 
     @property
     def _llm_type(self) -> str:
@@ -554,7 +556,7 @@ class LocalRAGAuditEngine(AuditEngine):
                 
                 groq_env_key = os.environ.get("GROQ_API_KEY", "")
                 if groq_env_key:
-                    fallbacks.append(GroqChatModel(api_key=groq_env_key, model_name="llama-3.3-70b-versatile"))
+                    fallbacks.append(GroqChatModel(api_key=groq_env_key, model_name=GROQ_MODELS[0]))
                 fallbacks.append(ChatOllama(model="qwen2.5:7b", temperature=0.0, base_url=base_url))
                 self.has_rag_backend = True
             elif mode == "groq":
@@ -562,7 +564,7 @@ class LocalRAGAuditEngine(AuditEngine):
                 
                 g_key = gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
                 if g_key:
-                    fallbacks.append(GeminiChatModel(api_key=g_key, model_name="gemini-1.5-flash"))
+                    fallbacks.append(GeminiChatModel(api_key=g_key, model_name=GEMINI_MODELS[0]))
                 fallbacks.append(ChatOllama(model="qwen2.5:7b", temperature=0.0, base_url=base_url))
                 self.has_rag_backend = True
             else:
@@ -570,10 +572,10 @@ class LocalRAGAuditEngine(AuditEngine):
                 
                 g_key = gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
                 if g_key:
-                    fallbacks.append(GeminiChatModel(api_key=g_key, model_name="gemini-1.5-flash"))
+                    fallbacks.append(GeminiChatModel(api_key=g_key, model_name=GEMINI_MODELS[0]))
                 groq_env_key = os.environ.get("GROQ_API_KEY", "")
                 if groq_env_key:
-                    fallbacks.append(GroqChatModel(api_key=groq_env_key, model_name="llama-3.3-70b-versatile"))
+                    fallbacks.append(GroqChatModel(api_key=groq_env_key, model_name=GROQ_MODELS[0]))
                 self.has_rag_backend = True
                 
             self.llm = RoutingChatModel(primary_llm=primary_llm, fallback_llms=fallbacks)

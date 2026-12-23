@@ -22,6 +22,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import streamlit as st
 import streamlit.components.v1 as components
 
+from ai_models import GEMINI_MODELS, GROQ_MODELS
+
 # Import core audit engine logic and models with forced reload to clear Streamlit's cache
 import importlib
 import audit_engine
@@ -618,7 +620,7 @@ def run_audit(api_key: str, model: str) -> None:
                     return
             
             engine = LocalRAGAuditEngine(
-                model_name=ss.get("groq_model_name", "llama-3.3-70b-versatile"),
+                model_name=ss.get("groq_model_name", GROQ_MODELS[0]),
                 mode="groq",
                 api_key=groq_key,
                 gemini_api_key=gemini_api_key,
@@ -631,7 +633,7 @@ def run_audit(api_key: str, model: str) -> None:
                 return
             
             engine = LocalRAGAuditEngine(
-                model_name=ss.get("gemini_model_name", "gemini-1.5-flash"),
+                model_name=ss.get("gemini_model_name", GEMINI_MODELS[0]),
                 mode="gemini",
                 api_key=gemini_key,
                 embedding_provider="Cloud Gemini Embeddings"
@@ -1709,14 +1711,10 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
   
             st.selectbox(
                 "Groq Model Name",
-                [
-                    "llama-3.3-70b-versatile",
-                    "llama3-8b-8192",
-                    "llama3-70b-8192",
-                ],
+                GROQ_MODELS,
                 index=0,
                 key="groq_model_name",
-                help="llama-3.3-70b-versatile gives the most accurate results."
+                help="The larger model (120b) is more accurate; the smaller one is faster."
             )
             emb_provider = st.selectbox(
                 "Embedding Provider",
@@ -1743,17 +1741,10 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
             )
             st.selectbox(
                 "Gemini Model Name",
-                [
-                    "gemini-2.5-flash",
-                    "gemini-2.5-pro",
-                    "gemini-2.0-flash",
-                    "gemini-1.5-flash",
-                    "gemini-1.5-pro",
-                    "gemini-2.0-flash-thinking-exp",
-                ],
+                GEMINI_MODELS,
                 index=0,
                 key="gemini_model_name",
-                help="gemini-1.5-flash is extremely fast; gemini-1.5-pro is recommended for higher reasoning quality."
+                help="The flash-lite model is the fastest; the flash models reason better."
             )
         api_key = ""
         model = ""
@@ -3447,9 +3438,9 @@ def render_rules_review_page() -> None:
     # ── Console Top bar Stats (Matching Screenshot Top Block) ───────────────
     engine_mode = ss.get("engine_mode", DETERMINISTIC_MODE)
     if engine_mode == "Cloud RAG (Gemini)":
-        engine_label = f"🤖 AI Mode ({ss.get('gemini_model_name', 'gemini-flash-latest')})"
+        engine_label = f"🤖 AI Mode ({ss.get('gemini_model_name', GEMINI_MODELS[0])})"
     elif engine_mode == "Cloud RAG (Groq)":
-        engine_label = f"🤖 AI Mode ({ss.get('groq_model_name', 'llama-3.3-70b-versatile')})"
+        engine_label = f"🤖 AI Mode ({ss.get('groq_model_name', GROQ_MODELS[0])})"
     elif engine_mode == "Local Llama RAG (Ollama)":
         engine_label = f"🤖 AI Mode ({ss.get('ollama_model_name', 'qwen2.5:7b')})"
     else:
