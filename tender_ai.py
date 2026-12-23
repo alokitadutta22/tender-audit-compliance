@@ -30,7 +30,7 @@ RULES_PROMPT = """You read part of a tender (a call for bids) for any kind of go
 Each line starts with its number. Answer with one JSON object:
 {"tender_number": {"value": "", "line": 0},
  "rules": [{"name": "short name", "type": "eligibility|document|specification", "asks": "what exactly must be met, with every number and unit", "lines": [12, 13], "due": "with the bid|later", "must": true, "reject_line": 0, "only_if": "", "compare": "at least|at most|", "number": null, "unit": "", "find": ["words"]}],
- "tables": [{"name": "Specification of the pump", "first_line": 30, "last_line": 61, "must": true, "reject_line": 0}],
+ "tables": [{"name": "the item, in the words of the text", "first_line": 30, "last_line": 61, "must": true, "reject_line": 0}],
  "notes": [{"name": "", "value": "", "lines": [20]}]}
 
 type: "eligibility" is what the bidder must be or have done. "document" is a paper that must be submitted. "specification" is a property of what is offered.
@@ -284,7 +284,12 @@ class TenderAI(AuditEngine):
         if first is None or last is None:
             return []
         pages = [Page(p.file, p.page, [l for l in p.lines if first <= l.number <= last]) for p in part]
+        # Small models can copy a name from the prompt, so a name has to be made of words of the tender.
+        known = {w for p in part for l in p.lines for w in words_of(l.text)} | {"specification", "table", "item"}
         name = text_of(table.get("name"), 80)
+        if not name or any(w not in known for w in words_of(name) if len(w) > 3):
+            name = next((f"Table on page {p.page}" for p in pages if p.lines), "Table")
+        table = {**table, "name": name}
         rules: List[Dict[str, Any]] = []
         step = f"Read the table: {name}"
         for _ in range(2):  # the second time only for the lines that the first answer passed over

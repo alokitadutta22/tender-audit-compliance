@@ -291,3 +291,13 @@ def test_small_coloured_card_on_a_large_page_is_read():
     text, _ = audit_engine.extract_text_from_pdf_bytes(out.getvalue(), stats=stats)
     assert "SAMPLE TRADERS" in text and "ABCDE1234F" in text
     assert stats["ocr"][0]["sure"] > 0.5
+
+
+def test_table_name_that_is_not_in_the_tender_is_not_used():
+    lines = [tender_ai.Line(1, "LED wall", "tender.pdf", 3), tender_ai.Line(2, "Pixel pitch 1.8 mm or lower", "tender.pdf", 3)]
+    engine = tender_ai.TenderAI(FakeClient({}))
+    engine._read_rows = lambda step, pages: [{"rows": [[2, "Pixel pitch", "1.8 mm or lower", "at most", 1.8, "mm", True]]}]
+    page = tender_ai.Page("tender.pdf", 3, lines)
+    groups = [engine._read_table({"name": name, "first_line": 1, "last_line": 2}, [page], {l.number: l for l in lines})[0]["group"]
+              for name in ("Specification of the pump", "LED wall")]
+    assert groups == ["Table on page 3", "LED wall"]
