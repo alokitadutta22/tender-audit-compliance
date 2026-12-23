@@ -46,6 +46,21 @@ def test_sample_audit_has_two_responsive_vendors_and_one_disqualified(demo_app):
     assert results["Vibrant IT"].score < 100
 
 
+def test_tender_with_a_specification_table_goes_through_the_rules_page(demo_app):
+    from test_real_tender_layout import MAF, TENDER, filled_table
+    app = click(demo_app(), "Load Demo Corpus")
+    app.session_state["bid_text"] = TENDER
+    app.session_state["bid"] = AuditEngine().parse_master_bid(TENDER)
+    app.session_state["vendor_files"] = {"Orbit Systems": {
+        "offer.pdf": filled_table("Yes", "Yes", "No", "Yes"),
+        "maf.pdf": MAF.format(vendor="Orbit Systems", number="ABC25X1234") + "PAN Card, GST Registration"}}
+    app = click(app.run(), "Confirm Rules")
+    assert not app.exception
+    result, = app.session_state["results"]
+    assert [s.status for s in result.mandatory_specs] == ["match", "match", "fail", "match"]
+    assert result.status == "Responsive"
+
+
 def test_visitors_do_not_see_each_others_work(demo_app, tmp_path):
     click(demo_app(), "Load Demo Corpus")
     assert demo_app().session_state["bid_text"] == ""

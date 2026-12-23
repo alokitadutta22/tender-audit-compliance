@@ -52,4 +52,13 @@ def test_ai_findings_are_flags_and_do_not_disqualify(engine):
     engine._apply_disqualification_gate(vendor, bid)
     assert [f.title for f in vendor.review_flags] == ["Missing EMD"]
     assert not vendor.disqualified
-    assert "1 AI flag to review" in engine._summarize(vendor)
+    assert "1 point to review" in engine._summarize(vendor)
+
+
+def test_table_rows_and_order_values_do_not_depend_on_the_ai(engine):
+    from test_real_tender_layout import TENDER
+    engine.llm = FakeListChatModel(responses=['{"tender_id": "bidder", "pqc": [], "mandatory_specs": [{"label": "UPS"}]}'])
+    bid = engine.parse_master_bid(TENDER)
+    assert bid["tender_id"] == "ABC25X1234"
+    assert [s["label"] for s in bid["mandatory_specs"]] == ["Brightness", "Contrast", "Warranty", "Speaker"]
+    assert [p["key"] for p in bid["pqc"]] == ["order_value"]

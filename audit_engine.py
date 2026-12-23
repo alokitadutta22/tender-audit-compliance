@@ -26,6 +26,8 @@ from typing import Any, Dict, List, Optional, Tuple
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 # Optional dependencies imported defensively
+import tender_parsing
+
 try:
     import pdfplumber  # type: ignore
     HAS_PDFPLUMBER = True
@@ -215,6 +217,19 @@ def find_file_and_page_for_match(text: str, match_index: int) -> Tuple[str, int]
     if page_markers:
         return "", int(page_markers[-1].group(1))
     return "", 1
+
+
+def _has_term(text: str, term: str) -> bool:
+    """Whether the text has the term as a whole word: "ups" is not in "startups"."""
+    return bool(re.search(r"(?<![a-z0-9])" + re.escape(term.strip().lower()) + r"(?![a-z])", text.lower()))
+
+
+def _file_text(combined_text: str, filename: Optional[str]) -> str:
+    start = combined_text.find(f"--- FILE {filename} ---")
+    if start == -1:
+        return ""
+    end = combined_text.find("--- FILE ", start + 9)
+    return combined_text[start:end] if end != -1 else combined_text[start:]
 
 
 def resolve_actual_document_page(doc: str, combined_text: str, filename: str, mandatory_docs: List[str]) -> int:
@@ -480,6 +495,9 @@ def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_ta
                 pages = []
                 for i, page in enumerate(pdf.pages, start=1):
                     ptext = page.extract_text() or ""
+                    if extract_tables and tender_parsing.is_spec_table_page(ptext):
+                        # Keep the gaps between columns, so that parameter and value can be told apart.
+                        ptext = "\n".join(l.rstrip() for l in page.extract_text(layout=True).split("\n") if l.strip())
                     
                     # If page has no text, try OCR fallback
                     if len(ptext.strip()) < 10:
@@ -623,6 +641,7 @@ class MAFResult:
     evidence: str        # textual proof
     source_file: str = ""
     page: int = 1
+    review_note: str = ""  # something a person should confirm
 
 
 @dataclass
@@ -644,7 +663,7 @@ class VendorResult:
     missing_documents: List[str] = field(default_factory=list)
     disqualified: bool = False
     violations: List[Violation] = field(default_factory=list)
-    # Points raised by the AI beyond the fixed checks. A person decides; they never change the verdict.
+    # Points that a person has to judge, such as rules that only the AI named. They never change the verdict.
     review_flags: List[Violation] = field(default_factory=list)
     score: float = 0.0
     mandatory_score: float = 0.0
@@ -909,6 +928,9 @@ class AuditEngine:
             return None
         low = bid_text.lower()
         
+        if spec.get("row"):
+            return tender_parsing.find_row(bid_text, spec["row"])
+
         bre = spec.get("bid_value_re")
         if bre:
             for m in re.finditer(bre, bid_text, re.I):
@@ -940,6 +962,10 @@ class AuditEngine:
             m = re.search(r"turnover[^0-9]*?(?:inr|rs\.?)?\s*([\d,\.]+)\s*crore", low)
             if m:
                 return m.start()
+        elif key == "order_value":
+            m = re.search(r"\borders?\b.{0,160}?not\s+less\s+than", low, re.S)
+            if m:
+                return m.start()
         elif key == "gem":
             idx = low.find("government e-marketplace")
             if idx == -1:
@@ -969,19 +995,18 @@ class AuditEngine:
         self.bid_text = text
         low = text.lower()
 
-        # Tender ID / Number
-        tender_id = ""
-        m = re.search(r"tender\s*(?:no\.?|number|id)\s*[:\-]?\s*([A-Z0-9][A-Z0-9/_\-]{4,})", text, re.I)
-        if m:
-            tender_id = m.group(1).strip().rstrip(".")
+        tender_id = tender_parsing.find_tender_id(text)
 
         mand_block, pref_block = self._split_spec_sections(text)
 
         mandatory_specs: List[Dict[str, Any]] = []
         preferred_specs: List[Dict[str, Any]] = []
-        for spec in SPEC_LIBRARY:
-            in_mand = any(k in mand_block.lower() for k in spec["bid_kw"])
-            in_pref = any(k in pref_block.lower() for k in spec["bid_kw"])
+        # A tender with specification tables states every requirement itself, so the library is not needed.
+        table_specs = tender_parsing.spec_table_requirements(text)
+        mandatory_specs.extend(table_specs)
+        for spec in [] if table_specs else SPEC_LIBRARY:
+            in_mand = any(_has_term(mand_block, k) for k in spec["bid_kw"])
+            in_pref = any(_has_term(pref_block, k) for k in spec["bid_kw"])
             required = self._bid_required_value(spec, mand_block if in_mand else pref_block)
             entry = {**spec, "required_value": required}
             if in_mand and spec["op"] != "gt_bonus":
@@ -991,6 +1016,10 @@ class AuditEngine:
 
         # PQC
         pqc: List[Dict[str, Any]] = []
+        order_choices = tender_parsing.parse_order_criterion(text)
+        if order_choices:
+            pqc.append({"key": "order_value", "label": tender_parsing.ORDER_VALUE_LABEL, "threshold": None,
+                        "unit": "", "section": "PQC", "choices": order_choices})
         m = re.search(r"minimum of\s*(\d+)\s*years?\s*of\s*experience", low)
         if m:
             pqc.append({"key": "experience", "label": "Minimum Experience",
@@ -1015,7 +1044,10 @@ class AuditEngine:
         mandatory_docs = []
         sec3 = self._section(text, "MANDATORY DOCUMENTS", "SECTION 5")
         sec3_low = sec3.lower() if sec3 else low
+        no_financial_pqc = re.search(r"financial\s+(?:pqc|pre-?qualification criteria)\s*:?\s*(?:\d+\w?\.)?\s*not applicable", low)
         for canonical, kws in doc_map:
+            if canonical == "Audited Balance Sheet" and no_financial_pqc:
+                continue
             if any(k in sec3_low for k in kws):
                 mandatory_docs.append(canonical)
 
@@ -1023,7 +1055,8 @@ class AuditEngine:
         general_info = []
         
         # Delivery / Completion Period
-        m_delivery = re.search(r"(?:completion|delivery)\s+(?:period|schedule|time)\s*(?:is|of|within)?\s*[:\-]?\s*(\d+\s*(?:months|weeks|days|years|month|week|day|year))", low)
+        m_delivery = re.search(r"delivery\s+period\s+for\s+supply\s+is\s*(\d+\s*(?:months|weeks|days))", low) \
+            or re.search(r"(?:completion|delivery)\s+(?:period|schedule|time)\s*(?:is|of|within)?\s*[:\-]?\s*(\d+\s*(?:months|weeks|days|years|month|week|day|year))", low)
         if m_delivery:
             general_info.append({"label": "Delivery Period", "required_value": m_delivery.group(1).title()})
         else:
@@ -1043,11 +1076,12 @@ class AuditEngine:
             general_info.append({"label": "Bid Validity Period", "required_value": "120 Days"})
             
         # EMD / Bid Security
-        m_emd = re.search(r"(?:emd|earnest\s+money\s+deposit|bid\s+security)\s*(?:of|is)?\s*[:\-]?\s*(?:inr|rs\.?)?\s*([\d,]+)", low)
+        m_emd = re.search(r"(?:emd|earnest\s+money\s+deposit|bid\s+security)\s*(?:of|is)?\s*[:\-]?\s*(?:inr|rs\.?)?\s*(\d[\d,]*)", low)
         if m_emd:
             general_info.append({"label": "Earnest Money Deposit (EMD)", "required_value": f"INR {m_emd.group(1)}"})
         else:
-            general_info.append({"label": "Earnest Money Deposit (EMD)", "required_value": "Bid Security Declaration Required"})
+            general_info.append({"label": "Earnest Money Deposit (EMD)", "required_value":
+                                 "Bid Security Declaration Required" if "bid security declaration" in low else "Not found in the tender"})
             
         # Holiday / Blacklisting Listing
         if "holiday listing" in low or "blacklisting" in low:
@@ -1060,7 +1094,7 @@ class AuditEngine:
         if m_local:
             general_info.append({"label": "Minimum Local Content (MII)", "required_value": m_local.group(1)})
         else:
-            general_info.append({"label": "Minimum Local Content (MII)", "required_value": "Class-I Local Supplier (Min 50%)"})
+            general_info.append({"label": "Minimum Local Content (MII)", "required_value": "Not found in the tender"})
 
         return {
             "tender_id": tender_id,
@@ -1190,6 +1224,7 @@ class AuditEngine:
         
         import difflib
         
+        page_numbers = {int(n) for n in re.findall(r"--- PAGE (\d+) ---", combined_text)}
         for doc in mandatory_docs:
             doc_lower = doc.lower()
             doc_tokens = re.findall(r'[a-z0-9]+', doc_lower)
@@ -1233,7 +1268,7 @@ class AuditEngine:
                     match = re.search(r'(?:page|pg\.?|pages)?\s*(\d+)(?:\s*-\s*\d+)?\s*$', line_low)
                     if match:
                         page_num = int(match.group(1))
-                        if page_num > 1:
+                        if page_num > 1 and page_num in page_numbers:
                             best_score = score
                             best_page = page_num
                             
@@ -1436,7 +1471,7 @@ class AuditEngine:
 
             if is_present:
                 # Resolve page number: check local index first, then fall back to robust document page resolver
-                if doc in resolved_pages:
+                if doc in resolved_pages and f"--- PAGE {resolved_pages[doc]} ---" in _file_text(combined_text, filename):
                     page = resolved_pages[doc]
                 else:
                     page = resolve_actual_document_page(doc, combined_text, filename, mandatory_docs)
@@ -1514,14 +1549,12 @@ class AuditEngine:
 
     def validate_maf(self, inventory: List[InventoryItem], files: Dict[str, str],
                      tender_id: str) -> MAFResult:
-        maf_file = next((i for i in inventory
-                         if i.doc_type == "Manufacturer's Authorization Form (MAF)"), None)
-        if not maf_file:
+        maf_page = tender_parsing.find_maf_page(files, tender_id, getattr(self, "bid_text", ""))
+        if not maf_page:
             return MAFResult(status=MAF_MISSING,
-                             evidence="No file in this vendor's submission was classified as a "
-                                      "Manufacturer's Authorization Form. No OEM authorization "
-                                      "letterhead or signature pattern was detected.")
-        text = files.get(maf_file.filename, "")
+                             evidence="No page in this vendor's submission is a Manufacturer's "
+                                      "Authorization Form for this tender.")
+        text = maf_page.text
         low = text.lower()
 
         # 1. OEM Letterhead
@@ -1548,13 +1581,23 @@ class AuditEngine:
                         if last_part in low and ("iocl" in low or "tender" in low or "ref" in low):
                             tender_present = True
 
+        # GeM gives every bid its own number, which the tender document may leave out.
+        review_note = ""
+        gem_number = tender_parsing.GEM_BID_NUMBER.search(text)
+        tender_has_gem_number = tender_parsing.GEM_BID_NUMBER.search(getattr(self, "bid_text", ""))
+        if tender_id and not tender_present and gem_number and not tender_has_gem_number:
+            tender_present = True
+            review_note = (f"The authorisation quotes GeM bid number {gem_number.group(0)}. The tender document does "
+                           f"not state its GeM bid number, so check that this is the same tender.")
+
         has_date = bool(re.search(r"\b\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4}\b", low)) or "date" in low or "bid" in low
 
         # 3. Warranty & Support Commitment
-        has_warranty = any(k in low for k in ["warranty", "support", "technical support", "guarantee", "honor"])
+        has_warranty = any(k in low for k in ["warranty", "support", "technical support", "guarantee", "honor"]) \
+            or bool(tender_parsing.confirms_warranty_elsewhere(files, maf_page))
 
         # 4. Authorized Signatory (Signature & Stamp)
-        has_signatory = any(k in low for k in ["signature", "signed", "stamped", "seal", "authorized representative", "authorized signatory", "director", "manager", "representative", "auth. signatory"])
+        has_signatory = any(k in low for k in ["signature", "signed", "stamped", "seal", "authorized representative", "authorized signatory", "authorised signatory", "director", "manager", "proprietor", "representative", "auth. signatory"])
 
         reasons = []
         if not has_letterhead:
@@ -1572,34 +1615,26 @@ class AuditEngine:
         if not has_signatory:
             reasons.append("Missing indication of signature or stamp from OEM authorized signatory")
 
-        pnum = 1
-        ref = re.search(re.escape(tender_id) if tender_present else r"tender\s*no\.?\s*[:\-]?\s*([A-Z0-9/_\-]{4,})", text, re.I)
-        if ref:
-            pnum = find_page_number_for_match(text, ref.start())
-        else:
-            m_auth = re.search(r"authoriz", text, re.I)
-            if m_auth:
-                pnum = find_page_number_for_match(text, m_auth.start())
-
-        snippet = self._snippet(text, tender_id if tender_present else "authorization")
+        pnum = maf_page.page
+        snippet = self._snippet(text, tender_id if tender_parsing.quotes_number(text, tender_id) else "authori")
 
         if not reasons:
             page_info = f" (Found on Page {pnum})"
             return MAFResult(status=MAF_VALID,
                              evidence=f"Authorization confirmed. Meets all criteria:\n"
                                       f"• OEM Letterhead verified\n"
-                                      f"• Tender Specific (No. {tender_id}) verified\n"
+                                      f"• Tender Specific (No. {gem_number.group(0) if review_note else tender_id}) verified\n"
                                       f"• Warranty & Support commitment confirmed\n"
                                       f"• OEM Authorized Signatory verified\n\n"
                                       f"Extracted evidence quote:{page_info}\n\"{snippet}\"",
-                             source_file=maf_file.filename,
-                             page=pnum)
+                             source_file=maf_page.file,
+                             page=pnum, review_note=review_note)
         else:
             return MAFResult(status=MAF_INVALID,
                              evidence="Document resembles an MAF but is non-compliant:\n• "
                                       + "\n• ".join(reasons)
                                       + f"\n\nExtracted Text:\n\"{snippet}\"",
-                             source_file=maf_file.filename,
+                             source_file=maf_page.file,
                              page=pnum)
 
     def extract_spec(self, spec: Dict[str, Any], vendor_text: str, mandatory: bool) -> SpecResult:
@@ -1626,6 +1661,8 @@ class AuditEngine:
                         pass
 
         unit = spec.get("unit", "")
+        if spec.get("row"):
+            return self._extract_table_row(spec, vendor_text, mandatory)
 
         # Safe defaults for vendor_kw
         vendor_kws = spec.get("vendor_kw", [])
@@ -1702,6 +1739,20 @@ class AuditEngine:
         return SpecResult(spec["label"], str(required), "[DATA LACKING]", "lacking", mandatory,
                           bid_file=bid_file, bid_page=bid_page)
 
+    def _extract_table_row(self, spec: Dict[str, Any], vendor_text: str, mandatory: bool) -> SpecResult:
+        """A row of the tender's specification table, answered on the copy that the vendor filled in."""
+        reader = getattr(self, "_table_reader", None)
+        if reader is None or reader.text is not vendor_text:
+            rows = [r["row"] for r in tender_parsing.spec_table_requirements(getattr(self, "bid_text", ""))]
+            reader = self._table_reader = tender_parsing.SpecTableReader(rows or [spec["row"]], vendor_text)
+        answer = reader.answer(spec["row"])
+        bid_pos = self._find_bid_pos(spec)
+        bid_file, bid_page = ("", 1) if bid_pos is None else find_file_and_page_for_match(self.bid_text, bid_pos)
+        file_name, page_num = find_file_and_page_for_match(vendor_text, answer.position) if answer.position >= 0 else ("", 1)
+        provided = f"{answer.text} (Pg {page_num})" if answer.status != "lacking" else "[DATA LACKING]"
+        return SpecResult(spec["label"], str(spec.get("required_value", "")), provided, answer.status, mandatory,
+                          file=file_name, page=page_num, bid_file=bid_file, bid_page=bid_page)
+
     @staticmethod
     def _find_number(text: str, spec: Dict[str, Any]) -> Optional[float]:
         val, _ = AuditEngine._find_number_and_pos(text, spec)
@@ -1758,6 +1809,7 @@ class AuditEngine:
 
     def detect_deviations(self, vendor_text: str) -> List[str]:
         deviations = []
+        bid_letters = re.sub(r"[\W\d_]+", "", getattr(self, "bid_text", "")).lower()
         patterns = [
             r"[^.]*cannot supply[^.]*\.",
             r"[^.]*instead we will provide[^.]*\.",
@@ -1769,6 +1821,8 @@ class AuditEngine:
             for m in re.finditer(pat, vendor_text, re.I):
                 snip = self._norm(m.group(0))
                 snip = re.sub(r"^[^a-zA-Z0-9]+", "", snip)
+                if re.sub(r"[\W\d_]+", "", snip).lower() in bid_letters:
+                    continue    # the tender's own words, on a form that the vendor sent back
                 if snip:
                     snip = snip[0].upper() + snip[1:]
                 if snip and snip not in deviations and len(snip) > 12:
@@ -1813,6 +1867,15 @@ class AuditEngine:
                                          provided, passed, req["section"],
                                          file=file_name, page=page_num,
                                          bid_file=bid_file, bid_page=bid_page))
+            elif req["key"] == "order_value":
+                choices = [tuple(c) for c in req.get("choices", [])]
+                orders = tender_parsing.find_orders(vendor_text)
+                file_name, page_num = find_file_and_page_for_match(vendor_text, orders[0][1]) if orders else ("", 1)
+                provided = ("Highest: " + ", ".join(f"INR {v / 1e5:.2f} Lakh" for v, _ in orders[:3])
+                            if orders else "No order values found")
+                results.append(PQCResult(req["label"], tender_parsing.describe_order_criterion(choices), provided,
+                                         tender_parsing.meets_order_criterion(orders, choices), req.get("section", ""),
+                                         file=file_name, page=page_num, bid_file=bid_file, bid_page=bid_page))
             elif req["key"] == "gem":
                 file_name, page_num = "", 1
                 pos = vendor_text.lower().find("gem registration")
@@ -1969,6 +2032,7 @@ class AuditEngine:
 
         # 3. Document checklist validation (run early to detect embedded docs like GeM Registration!)
         result.document_checklist = self._validate_document_checklist_deterministic(bid.get("mandatory_docs", []), result.inventory, combined_text)
+        self._match_checklist_to_maf(result)
 
         # Calculate has_gem_doc dynamically (checking both inventory and document checklist)
         has_gem_doc = ("GeM Registration" in present_types or result.document_checklist.get("GeM Registration", {}).get("status") == "Compliant")
@@ -2070,6 +2134,11 @@ class AuditEngine:
                         f'Section 3.1: The MAF must be on OEM letterhead and reference Tender No. "{tender_id}".',
                         r.maf.evidence))
 
+        if r.maf and r.maf.status == MAF_VALID and r.maf.review_note:
+            r.review_flags.append(Violation(
+                "Confirm the GeM bid number", f'The authorisation must be for Tender No. "{tender_id}".', r.maf.review_note))
+        self._flag_unread_answers(r, bid)
+
         # Other mandatory documents
         for doc in r.missing_documents:
             if doc == "Manufacturer's Authorization Form (MAF)":
@@ -2077,7 +2146,8 @@ class AuditEngine:
                     continue  # Waived!
                 else:
                     # Let it fall through to generate a standard missing MAF violation
-                    pass
+                    if r.maf and r.maf.status == MAF_MISSING:
+                        continue  # already reported by the MAF gate
             r.violations.append(Violation(
                 f"Missing Mandatory Document — {doc}",
                 f"Section 3: Submission of {doc} is mandatory.",
@@ -2085,7 +2155,14 @@ class AuditEngine:
 
         # PQC gate
         for p in r.pqc:
-            if not p.passed:
+            if p.label == tender_parsing.ORDER_VALUE_LABEL:
+                # Order dates, similar items and the relaxation for MSEs and startups need a person.
+                r.review_flags.append(Violation(
+                    "Confirm the past orders" if p.passed else "Past orders look too small",
+                    f"Orders in the last five years for similar items: {p.required}.",
+                    f"{p.provided}. " + ("Check their dates and that the items are similar."
+                                         if p.passed else "Check for orders that were not read, and for an MSE or startup relaxation.")))
+            elif not p.passed:
                 r.violations.append(Violation(
                     f"Pre-Qualification Failure — {p.label}",
                     f"Section {p.section}: Requirement is {p.required}.",
@@ -2094,77 +2171,91 @@ class AuditEngine:
         r.disqualified = len(r.violations) > 0
         r.status = STATUS_DISQUALIFIED if r.disqualified else STATUS_RESPONSIVE
 
+    @staticmethod
+    def _match_checklist_to_maf(r: VendorResult) -> None:
+        """The checklist only looks for the document's name, so the MAF check decides its entry."""
+        for doc, entry in r.document_checklist.items():
+            if r.maf and ("maf" in doc.lower() or "manufacturer's auth" in doc.lower()):
+                if r.maf.status == MAF_MISSING:
+                    entry.update(status="Missing", page=None, file=None, finding=r.maf.evidence)
+                elif r.maf.source_file:
+                    entry.update(status="Compliant" if r.maf.status == MAF_VALID else "Non-Compliant",
+                                 page=r.maf.page, file=r.maf.source_file)
+                    if r.maf.status != MAF_VALID:
+                        entry["finding"] = "Found, but it does not meet the requirements. See the MAF check."
+
+    @staticmethod
+    def _flag_unread_answers(r: VendorResult, bid: Dict[str, Any]) -> None:
+        """Says when the vendor's answers are missing or unreadable, so that a low score is not taken as a refusal."""
+        tables: Dict[str, List[str]] = {}
+        for spec, result in zip(bid.get("mandatory_specs", []), r.mandatory_specs):
+            if spec.get("row"):
+                tables.setdefault(spec["row"]["table"], []).append(result.status)
+        for table, statuses in tables.items():
+            unread = statuses.count("lacking")
+            if unread:
+                r.review_flags.append(Violation(
+                    f"{unread} of {len(statuses)} answers not found", f"Specifications of {table}",
+                    "No clear answer could be read. The vendor may have left it out, or written it by hand or on a scan."))
+
     def evaluate_document_dependencies_and_exemptions(self, r: VendorResult, bid: Dict[str, Any], combined_text: str, vector_store: Any = None) -> None:
+        # The vendor sends the tender's forms back, so only the text that the vendor added counts.
+        bid_text = getattr(self, "bid_text", "") or bid.get("raw", "")
+        low_bid = bid_text.lower()
+        own_text = tender_parsing.vendor_own_text(combined_text, bid_text)
         low_text = combined_text.lower()
-        
+
+        def report(title: str, requirement: str, finding: str, asked_for: str) -> None:
+            """A document that the tender asks for disqualifies when missing. Any other is for a person to judge."""
+            target = r.violations if re.search(asked_for, low_bid) else r.review_flags
+            target.append(Violation(title, requirement, finding))
+
         # Check if bidder has a valid Udyam certificate
-        has_udyam = False
+        has_udyam = bool(re.search(r"\budyam-[a-z]{2}-\d{2}-\d{7}\b", low_text))
         for doc_name, entry in r.document_checklist.items():
             if ("udyam" in doc_name.lower() or "msme" in doc_name.lower()) and entry.get("status") == "Compliant":
                 has_udyam = True
                 break
 
-        # 1. EMD Exemption Dependency Check
-        # If they claim EMD exemption/MSME status, they must have Udyam or NSIC
-        claims_emd_exempt = any(k in low_text for k in ["emd exemption", "exempt from emd", "bid security exemption", "exemption from earnest money", "seeking emd exemption"])
-        if claims_emd_exempt and not has_udyam:
-            # Check if NSIC is present
+        # 1. EMD exemption: needs Udyam or NSIC
+        if tender_parsing.claims_emd_exemption(own_text) and not has_udyam:
             has_nsic = any(k in low_text for k in ["nsic certificate", "nsic registration", "national small industries"])
             if not has_nsic:
-                r.violations.append(Violation(
-                    "EMD Exemption Claimed but Certificate Missing",
-                    "GFR Rule 170(i) / Public Procurement Policy: Exemption from EMD requires submission of a valid Udyam Registration (MSME) or NSIC certificate.",
-                    "Bidder claims EMD/bid security exemption, but no valid Udyam or NSIC certificate was detected."
-                ))
+                report("EMD Exemption Claimed but Certificate Missing",
+                       "GFR Rule 170(i) / Public Procurement Policy: Exemption from EMD requires submission of a valid Udyam Registration (MSME) or NSIC certificate.",
+                       "Bidder claims EMD/bid security exemption, but no valid Udyam or NSIC certificate was detected.",
+                       r"udyam|nsic")
 
-        # 2. Partnership Firm Document Dependency Check
-        # Rule: Partnership firm requires Partnership Deed and Power of Attorney
-        # Detect Partnership from PAN card 4th character ('F') or text keywords
-        is_partnership = False
-        pan_match = re.search(r'\b[A-Z0-9]{3}(F)[A-Z0-9][0-9]{4}[A-Z0-9]\b', combined_text)
-        if pan_match:
-            is_partnership = True
-        elif any(k in low_text for k in ["partnership deed", "partnership firm", "partners of the firm"]):
-            is_partnership = True
-            
-        if is_partnership:
-            has_deed = any(k in low_text for k in ["partnership deed", "deed of partnership"])
-            has_poa = any(k in low_text for k in ["power of attorney", "poa ", "authorized partner"])
-            if not has_deed:
-                r.violations.append(Violation(
-                    "Partnership Deed Missing",
-                    "Indian Partnership Act / Tender Terms: Bidders operating as a Partnership Firm must submit the registered Partnership Deed.",
-                    "Bidder identified as a Partnership Firm (either via PAN or text), but no Partnership Deed was submitted."
-                ))
-            if not has_poa:
-                r.violations.append(Violation(
-                    "Power of Attorney Missing",
-                    "Tender Terms: Partnership firms must submit a Power of Attorney (PoA) in favor of the signing partner.",
-                    "Bidder identified as a Partnership Firm, but no Power of Attorney authorizing the signatory was found."
-                ))
+        # 2. Partnership firm: needs the deed and a Power of Attorney
+        if tender_parsing.is_partnership(r.name, combined_text):
+            if not re.search(r"partnership deed|deed of partnership", low_text):
+                report("Partnership Deed Missing",
+                       "Indian Partnership Act: Bidders operating as a Partnership Firm submit the registered Partnership Deed.",
+                       "Bidder is a Partnership Firm, but no Partnership Deed was found.",
+                       r"partnership deed|deed of partnership")
+            if not re.search(r"power of attorney|\bpoa\b|authori[sz]ed partner", own_text, re.I):
+                report("Power of Attorney Missing",
+                       "Partnership firms submit a Power of Attorney (PoA) in favor of the signing partner.",
+                       "Bidder is a Partnership Firm, but no Power of Attorney authorizing the signatory was found.",
+                       r"partner[^.]{0,200}power of attorney|power of attorney[^.]{0,200}partner")
 
-        # 3. Consortium / Joint Venture Document Dependency Check
-        # Rule: Consortium/JV requires Joint Bidding Agreement / MoU and PoA for Lead Member
-        is_consortium = any(k in low_text for k in ["consortium", "joint venture", " jv ", "lead member", "joint bidding"])
-        if is_consortium:
-            has_agreement = any(k in low_text for k in ["joint venture agreement", "jv agreement", "consortium agreement", "joint bidding agreement", "memorandum of understanding", "mou"])
-            has_lead_poa = any(k in low_text for k in ["power of attorney for lead member", "lead member poa", "authorized lead member"])
-            if not has_agreement:
-                r.violations.append(Violation(
-                    "JV / Consortium Agreement Missing",
-                    "Tender Terms: Consortium/Joint Venture bidders must submit a legally binding Joint Bidding Agreement or MoU.",
-                    "Bidder identified as a Consortium/JV, but no Joint Venture Agreement/MoU was submitted."
-                ))
-            if not has_lead_poa and not has_udyam: # Udyam single bidders don't need lead member PoA
-                r.violations.append(Violation(
-                    "Lead Member Power of Attorney Missing",
-                    "Tender Terms: Consortium/JV bids must include a Power of Attorney designating the Lead Member.",
-                    "Bidder identified as a Consortium/JV, but no Lead Member Power of Attorney was found."
-                ))
+        # 3. Consortium / joint venture: needs the agreement and a PoA for the lead member
+        if tender_parsing.is_consortium_bid(own_text):
+            low_own = own_text.lower()
+            if not any(k in low_own for k in ["joint venture agreement", "jv agreement", "consortium agreement", "joint bidding agreement", "memorandum of understanding"]):
+                report("JV / Consortium Agreement Missing",
+                       "Consortium/Joint Venture bidders submit a legally binding Joint Bidding Agreement or MoU.",
+                       "Bidder identified as a Consortium/JV, but no Joint Venture Agreement/MoU was submitted.",
+                       r"joint bidding agreement|(?:jv|joint venture|consortium) agreement|memorandum of understanding")
+            if not any(k in low_own for k in ["power of attorney for lead member", "lead member poa", "authorized lead member"]) and not has_udyam:
+                report("Lead Member Power of Attorney Missing",
+                       "Consortium/JV bids include a Power of Attorney designating the Lead Member.",
+                       "Bidder identified as a Consortium/JV, but no Lead Member Power of Attorney was found.",
+                       r"lead member[^.]{0,200}power of attorney|power of attorney[^.]{0,200}lead member")
 
         # 4. Make in India (MII) CA Certificate Dependency Check
         # Rule: If tender value is > 10 Crores (we can check turnover threshold or bid PQC), MII preference requires CA certificate
-        claims_mii = any(k in low_text for k in ["class-i local supplier", "class-ii local supplier", "local content percentage", "mii preference"])
+        claims_mii = any(k in own_text.lower() for k in ["class-i local supplier", "class-ii local supplier", "local content percentage", "mii preference"])
         if claims_mii:
             # Estimate tender value > 10 Cr from turnover threshold (e.g. if turnover threshold is >= 5.0 Cr)
             turnover_req = 0.0
@@ -2195,7 +2286,7 @@ class AuditEngine:
         summary = self._summarize_verdict(r)
         if r.review_flags:
             count = len(r.review_flags)
-            summary += f"\n• {count} AI flag{'s' if count > 1 else ''} to review"
+            summary += f"\n• {count} point{'s' if count > 1 else ''} to review"
         return summary
 
     def _summarize_verdict(self, r: VendorResult) -> str:

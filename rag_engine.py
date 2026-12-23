@@ -16,6 +16,7 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+import tender_parsing
 from ai_models import GEMINI_MODELS, GROQ_MODELS
 
 # Import core audit engine classes & constants
@@ -766,13 +767,21 @@ class LocalRAGAuditEngine(AuditEngine):
             resp = chain.invoke({"tender_content": tender_content})
             res = parse_json_safely(resp.content)
             
+            # Rows of a specification table and order values are read exactly by the fixed rules.
+            fixed = super().parse_master_bid(text)
+            tender_id = str(res.get("tender_id", "")).strip()
+            if fixed["tender_id"] and not (re.search(r"\d", tender_id) and tender_parsing.quotes_number(text, tender_id)):
+                tender_id = fixed["tender_id"]
+            order_value = [p for p in fixed["pqc"] if p["key"] == "order_value"]
+            table_specs = [s for s in fixed["mandatory_specs"] if s.get("row")]
+
             # Formulate the response
             return {
-                "tender_id": str(res.get("tender_id", "")).strip(),
-                "pqc": res.get("pqc", []),
+                "tender_id": tender_id,
+                "pqc": res.get("pqc", []) + order_value,
                 "mandatory_docs": res.get("mandatory_docs", []),
                 "mandatory_docs_evidence": res.get("mandatory_docs_evidence", {}),
-                "mandatory_specs": res.get("mandatory_specs", []),
+                "mandatory_specs": table_specs or res.get("mandatory_specs", []),
                 "preferred_specs": res.get("preferred_specs", []),
                 "raw": text
             }
@@ -1902,6 +1911,7 @@ class LocalRAGAuditEngine(AuditEngine):
             # Step 10: Document checklist validation (run early to detect embedded docs like GeM Registration!)
             write_engine_log(f"[RAG Engine] [{name}] Step 10: Validating mandatory documents checklist...")
             result.document_checklist = self._validate_document_checklist_rag(vector_store, bid.get("mandatory_docs", []), result.inventory, combined_text)
+            self._match_checklist_to_maf(result)
 
             # Calculate has_gem_doc dynamically (checking both inventory and document checklist)
             has_gem_doc = ("GeM Registration" in present_types or result.document_checklist.get("GeM Registration", {}).get("status") == "Compliant")
@@ -1913,7 +1923,8 @@ class LocalRAGAuditEngine(AuditEngine):
             unresolved_pqcs = []
             pqc_results_map = {}
             for req, p_res in zip(bid.get("pqc", []), regex_pqcs):
-                if p_res.passed:
+                # Order values are added up by the fixed rules, so the AI is not asked about them.
+                if p_res.passed or req["key"] == "order_value":
                     pqc_results_map[req["key"]] = p_res
                 else:
                     unresolved_pqcs.append(req)

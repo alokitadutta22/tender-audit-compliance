@@ -1,0 +1,108 @@
+"""Checks how a tender with specification tables is read. All names, numbers and values are made up."""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import tender_parsing
+from audit_engine import AuditEngine
+
+TENDER = """--- PAGE 1 ---
+Tender No.: ABC25X1234
+Offers from startups are welcome. The delivery period for supply is 10 weeks.
+The bidder should have completed three orders each of value not less than INR 20.00 Lakhs
+or two orders each of value not less than INR 30.00 Lakhs
+or one order of value not less than INR 40.00 Lakhs.
+Documents: PAN Card, GST Registration, Manufacturer's Authorization Form (MAF).
+In case the bidder is a Partnership Firm or a Consortium, details of all partners are needed.
+--- PAGE 2 ---
+SPECIFICATIONS OF 50 INCH DISPLAY
+SL NO  PARAMETER       VALUE           COMPLIANCE (YES/NO)
+1      Brightness      400 nit
+2      Contrast        5000:1
+3      Warranty        3 Years
+4      Speaker         10W x 2
+"""
+
+MAF = """--- PAGE 1 ---
+Manufacturer Authorization Form
+We, Lumen Displays Ltd, authorize M/s {vendor} to bid for Tender No. {number}.
+We confirm 3 years warranty and support. Date: 01.02.2026
+For Lumen Displays Ltd, Authorised Signatory, Email: sales@lumen.example
+"""
+
+
+def filled_table(*answers):
+    rows = ["1      Brightness      400 nit", "2      Contrast        5000:1",
+            "3      Warranty        3 Years", "4      Speaker         10W x 2"]
+    head = "SPECIFICATIONS OF 50 INCH DISPLAY\nSL NO  PARAMETER  VALUE  COMPLIANCE (YES/NO)\n"
+    return "--- PAGE 1 ---\n" + head + "\n".join(f"{r}     {a}" for r, a in zip(rows, answers))
+
+
+def audit(name="Orbit Systems Private Limited", answers=("Yes",) * 4, maf="ABC25X1234", extra=""):
+    engine = AuditEngine()
+    bid = engine.parse_master_bid(TENDER)
+    files = {"offer.pdf": filled_table(*answers),
+             "tax.pdf": "--- PAGE 1 ---\nPAN Card AAAPL1234C\n--- PAGE 2 ---\nGST Registration 19AAAPL1234C1Z5",
+             "forms.pdf": TENDER + extra}
+    if maf:
+        files["maf.pdf"] = MAF.format(vendor=name, number=maf)
+    return engine.analyze_vendor(name, files, {}, bid)
+
+
+def titles(items):
+    return [i.title for i in items]
+
+
+def test_tender_is_read_from_its_own_table():
+    bid = AuditEngine().parse_master_bid(TENDER)
+    assert bid["tender_id"] == "ABC25X1234"
+    assert [(s["label"], s["required_value"]) for s in bid["mandatory_specs"]] == [
+        ("Brightness", "400 nit"), ("Contrast", "5000:1"), ("Warranty", "3 Years"), ("Speaker", "10W x 2")]
+    assert {g["label"]: g["required_value"] for g in bid["general_info"]}["Delivery Period"] == "10 Weeks"
+
+
+def test_answers_beside_the_rows_decide_compliance():
+    statuses = [s.status for s in audit(answers=("Yes", "No", "Yes", "")).mandatory_specs]
+    assert statuses == ["match", "fail", "match", "lacking"]
+
+
+def test_words_on_the_tenders_own_forms_say_nothing_about_the_vendor():
+    result = audit()
+    assert result.status == "Responsive"
+    assert not any("Partnership" in t or "Consortium" in t for t in titles(result.violations + result.review_flags))
+
+
+def test_unread_answers_and_small_orders_are_for_a_person_to_judge():
+    result = audit(answers=("Yes", "Yes", "Yes", ""), extra="\nTotal Order Value: 1500000")
+    assert {"1 of 4 answers not found", "Past orders look too small"} <= set(titles(result.review_flags))
+    assert result.status == "Responsive"
+
+
+@pytest.mark.parametrize("values, met", [
+    ([4000000], True), ([3000000, 3100000], True), ([2000000, 2100000, 2200000], True), ([3900000, 2900000], False)])
+def test_order_values_meet_any_one_of_the_choices(values, met):
+    orders = tender_parsing.find_orders("\n".join(f"Total Order Value: {v}" for v in values))
+    assert tender_parsing.meets_order_criterion(orders, tender_parsing.parse_order_criterion(TENDER)) is met
+
+
+def test_missing_authorisation_disqualifies_and_the_checklist_agrees():
+    result = audit(maf=None)
+    assert result.disqualified
+    entry = next(v for k, v in result.document_checklist.items() if "MAF" in k)
+    assert entry["status"] == "Missing"
+
+
+def test_gem_bid_number_is_accepted_but_flagged():
+    result = audit(maf="GEM/2026/B/1234567")
+    assert result.status == "Responsive"
+    assert "Confirm the GeM bid number" in titles(result.review_flags)
+    assert audit(maf="XYZ99Q0001").disqualified
+
+
+def test_pan_shows_a_partnership_firm():
+    assert tender_parsing.is_partnership("Orbit Systems", "PAN: AAAFO1234C")
+    assert not tender_parsing.is_partnership("Orbit Systems", "PAN: AAAPO1234C")

@@ -26,7 +26,9 @@ from ai_models import GEMINI_MODELS, GROQ_MODELS
 
 # Import core audit engine logic and models with forced reload to clear Streamlit's cache
 import importlib
+import tender_parsing
 import audit_engine
+importlib.reload(tender_parsing)
 importlib.reload(audit_engine)
 from audit_engine import (
     AuditEngine,
@@ -2733,7 +2735,7 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
             tq_cls = "tq-ok"
             tq_details = ""
         if r.review_flags:
-            tq_details += f"<div style='font-size:11px; margin-top:6px; color:#F59E0B; text-align: left;'>AI flags to review: {len(r.review_flags)}</div>"
+            tq_details += f"<div style='font-size:11px; margin-top:6px; color:#F59E0B; text-align: left;'>Points to review: {len(r.review_flags)}</div>"
             
         row_cells.append(f"""
           <td style="text-align: left;">
@@ -3063,14 +3065,14 @@ def render_review_flags(r: VendorResult) -> str:
     if not r.review_flags:
         return ""
     svg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>'
-    out = (f'<div class="sh-box sh-amber">{svg}<span class="title">Flagged by AI for Human Review</span><span class="line"></span></div>'
+    out = (f'<div class="sh-box sh-amber">{svg}<span class="title">Flagged for Human Review</span><span class="line"></span></div>'
            '<div style="font-size: 13px; color: var(--muted); margin-bottom: 10px;">'
            'These points did not affect the verdict or the score. Check each one against the tender.</div>')
     for v in r.review_flags:
         out += f"""
         <div class="viol" style="background: rgba(245,158,11,0.08); border-color: rgba(245,158,11,0.35);">
           <div class="vt" style="color: #F59E0B;">{html.escape(str(v.title))}</div>
-          <div class="row"><span class="k">Rule the AI cited:</span> {html.escape(str(v.requirement))}</div>
+          <div class="row"><span class="k">Rule:</span> {html.escape(str(v.requirement))}</div>
           <div class="row"><span class="k">Finding:</span> {html.escape(str(v.finding))}</div>
         </div>"""
     return out
@@ -3502,6 +3504,12 @@ def render_rules_review_page() -> None:
     # ── Initialize State Lists ──────────────────────────────────────────────
     pqc_list = bid.get("pqc", [])
     ss.setdefault("rr_pqc", [dict(p) for p in pqc_list])
+    # The form keeps its own copy of the rules, so it has to start again when another tender is loaded.
+    if ss.get("rr_for_tender") != ss.bid_text:
+        for k in [k for k in ss if str(k).startswith("rr_")]:
+            del ss[k]
+        ss.rr_for_tender = ss.bid_text
+
     if "rr_pqc_init" not in ss:
         ss.rr_pqc = [dict(p) for p in pqc_list]
         ss.rr_pqc_init = True
