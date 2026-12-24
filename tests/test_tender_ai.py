@@ -305,7 +305,7 @@ def test_table_name_that_is_not_in_the_tender_is_not_used():
 
 def test_a_rule_rejects_only_if_the_named_line_speaks_of_rejection():
     texts = ["Bidders shall submit a turnover certificate.", "Phone and email of the bidder", "Name of the bank", "Branch",
-             "Address", "An Integrity Pact is needed. Bids without it are", "liable to be rejected."]
+             "Address", "An Integrity Pact is needed. Bids without it are", "rejected."]
     lines = {i: tender_ai.Line(i, t, "t.pdf", 1) for i, t in enumerate(texts, start=1)}
     engine = tender_ai.TenderAI(FakeClient({}))
     wrong = engine._make_rule({"name": "Turnover", "asks": "certificate", "lines": [1], "reject_line": 2}, lines)
@@ -372,3 +372,60 @@ def test_rules_with_different_names_are_not_removed_as_repeats():
     _, lines = page_and_lines(*names)
     rules = [engine._make_rule({"lines": [n], "name": lines[n].text, "asks": "", "type": "document"}, lines) for n in lines]
     assert [r["name"] for r in engine._merge(rules, [])] == names[:3]
+
+
+def test_a_bid_that_the_buyer_may_reject_is_left_to_a_person():
+    _, lines = page_and_lines("A bid without the test report is", "liable to be rejected.")
+    rule = tender_ai.TenderAI(FakeClient({}))._make_rule({"name": "Test report", "asks": "report", "lines": [1], "reject_line": 1}, lines)
+    assert (rule["reject"], rule["unsure"]) == (False, True)
+
+
+def test_a_list_under_a_heading_about_rejection_rejects():
+    _, lines = page_and_lines("A bid shall be rejected in these cases:", "1. False papers", "2. Late bid", "3. Joint bid", "4. Bidder is blacklisted",
+                              "Payment is made in these steps:", "1. Advance", "2. On delivery", "3. After the test", "4. At the end")
+    engine = tender_ai.TenderAI(FakeClient({}))
+    rules = [engine._make_rule({"name": "Rule", "asks": "", "lines": [n], "reject_line": n}, lines) for n in (5, 10)]
+    assert [r["reject"] for r in rules] == [True, False]
+
+
+def test_row_numbers_printed_in_the_table_are_not_taken_for_line_numbers():
+    texts = [f"text {i}" for i in range(1, 11)] + ["1 Diode Type | SMD", "2 Output | Audio jack", "3 Type | Internal"]
+    page, lines = page_and_lines(*texts)
+    engine = tender_ai.TenderAI(FakeClient({}))
+    engine._read_rows = lambda step, pages: [{"rows": [[1, "Diode Type", "SMD"], [2, "Output", "Audio jack"], [3, "Type", "Internal"]]}]
+    rules = engine._read_table({"name": "", "first_line": 11, "last_line": 13}, [page], lines)
+    assert [(r["line"], r["name"]) for r in rules] == [(11, "Diode Type"), (12, "Output"), (13, "Type")]
+
+
+def test_a_limit_stated_on_another_page_is_looked_up():
+    client = FakeClient({})
+    client.ask = lambda *a, **k: {"found": [{"rule": 1, "asks": "valid for 120 days", "lines": [2], "compare": "at least", "number": 120, "unit": "days"},
+                                            {"rule": 2, "asks": "at least 9 years", "lines": [2], "number": 9}]}
+    engine = tender_ai.TenderAI(client)
+    lines = {1: tender_ai.Line(1, "Bid validity below the period stated in the tender", "t.pdf", 1),
+             2: tender_ai.Line(2, "The validity of offers is 120 days", "t.pdf", 2),
+             3: tender_ai.Line(3, "Experience as stated in the tender", "t.pdf", 1)}
+    rules = [engine._make_rule({"lines": [n], "name": lines[n].text[:12], "asks": "as stated in the tender"}, lines) for n in (1, 3)]
+    engine._look_up_limits(rules, [tender_ai.Page("t.pdf", 1, [lines[1], lines[3]]), tender_ai.Page("t.pdf", 2, [lines[2]])], lines)
+    assert (rules[0]["op"], rules[0]["number"]) == ("gte", 120) and "page 2" in rules[0]["asks"]
+    assert rules[1]["number"] is None and rules[1]["asks"] == "as stated in the tender"
+
+
+def test_a_long_list_of_rules_is_asked_in_parts_with_similar_names_together():
+    client, asked = FakeClient({}), []
+    client.page_chars = 200
+    client.ask = lambda step, system, question: asked.append(question) or {}
+    _, lines = page_and_lines(*["text"] * 6)
+    names = ["Insolvency declaration", "Bank account", "Power of attorney", "Company address", "Tax returns", "No insolvency proceedings"]
+    engine = tender_ai.TenderAI(client)
+    engine._merge([engine._make_rule({"lines": [n], "name": name, "asks": "x" * 40}, lines) for n, name in enumerate(names, start=1)], [])
+    assert len(asked) > 1 and "Insolvency declaration" in asked[0] and "No insolvency proceedings" in asked[0]
+
+
+def test_a_condition_that_no_paper_mentions_goes_to_a_person():
+    checks = {k: v for k, v in GOOD.items() if k != "Meals a day"}
+    result = audit(OFFER, checks, edit=lambda rules: rules[1].update(reject=True))
+    assert not result.disqualified and [f.title for f in result.review_flags] == ["Meals a day"]
+    result = audit(OFFER, {**checks, "Meals a day": {"result": "fails", "value": "650", "at": "650 meals"}},
+                   edit=lambda rules: rules[1].update(reject=True, op=None))
+    assert result.disqualified

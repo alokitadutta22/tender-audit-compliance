@@ -59,6 +59,11 @@ drop: rules that a buyer cannot check in the papers sent with a bid. That is any
 reject: rules without "(rejects)" for which a note says that such a bid is rejected.
 Use only what is written here."""
 
+WHERE_PROMPT = """These rules of a tender point to another place in the same tender for the exact limit. Find that limit in the lines given. Each line starts with its number. Answer with one JSON object:
+{"found": [{"rule": 4, "asks": "Work finished within 6 weeks", "lines": [57], "compare": "at most", "number": 6, "unit": "weeks"}]}
+compare: "at least", "at most" or "".
+Leave a rule out if the lines do not state its limit. Never guess."""
+
 FILES_PROMPT = """These are the files of one bidder. Say what each file is. Answer with one JSON object:
 {"files": [{"file": 1, "is": "2 to 6 words, such as: Filled-in technical bid"}]}
 Judge by the text, not by the file name. If the text does not tell, write "Unclear"."""
@@ -125,10 +130,23 @@ REJECTION = re.compile(r"reject|disqualif|ineligib|not (?:be )?(?:eligible|consi
                        r"non-?responsive|cancell?ed|debarred|ignored|निरस्त|अस्वीकार|अयोग्य", re.I)
 
 
+# Wording that leaves the decision to the buyer. A person decides then, not the app.
+MAY_REJECT = re.compile(r"\bliable\b|\bmay\b|\bcan be\b|\brights? to\b", re.I)
+# A rule whose limit is written in another place: "not less than the validity stated in the tender document"
+ELSEWHERE = re.compile(r"(?:stated|specified|prescribed|mentioned|given|required|defined|indicated)\s+(?:\w+\s+){0,3}"
+                       r"(?:tender|nit|bid document|rfp|rfq|enquiry)", re.I)
+FORM_WORDS = {"submission", "submit", "submitted", "signed", "signing", "stamped", "format", "form", "document", "copy",
+              "declaration", "certificate", "undertaking", "proforma", "required", "requirement"}
 NOT_APPLICABLE = re.compile(r"not\s*applicable", re.I)
 CONDITION = re.compile(r"\b(?:where|when|if|in cases?|unless)\b", re.I)  # "in case the Code is not applicable"
 TABLE_ROW = re.compile(r"\s*(\d{1,3})[.)]?\s+(\S.*\S)\s*$")  # "13 Video Rate 50/60 Hz"
 EXAMPLE_NAME = "the item, in the words of the text"  # as in RULES_PROMPT
+
+
+def buyer_decides(text: str, start: int = 0) -> bool:
+    """Whether the first word about rejection follows "liable to be", "may be" or the like."""
+    match = REJECTION.search(text, start)
+    return bool(match and MAY_REJECT.search(text[max(match.start() - 45, 0):match.start()]))
 
 
 def plain(text: str) -> str:
@@ -245,6 +263,9 @@ class TenderAI(AuditEngine):
                 used |= {(l.file, l.page) for key in ("rules", "notes") for raw in items_of(answer, key)
                          for l in self._cited(raw, lines)}
                 for raw in items_of(answer, "rules"):
+                    if text_of(raw.get("due")).lower() == "later" and text_of(raw.get("type")).lower() != "specification":
+                        # Not for the verdict, but the person who confirms the rules should see it.
+                        notes.append(self._after_award(raw, lines))
                     rule = self._make_rule(raw, lines)
                     if rule:
                         rules.append(rule)
@@ -265,14 +286,62 @@ class TenderAI(AuditEngine):
                     value = text_of(number.get("value"), 80)
                     if len(plain(value)) > 3 and plain(value) in plain(text):
                         tender_id = value
+        notes = [n for n in notes if n]
         rules = self._missed_rows(rules, pages, lines)
         rules = self._merge(rules, notes)
+        self._look_up_limits(rules, pages, lines)
         self._mark_not_applicable(rules, lines)
         self.client.log.add("note", text=f"Found {len(rules)} rules in {len(lines)} lines of the tender, "
                                          f"{sum(1 for r in rules if r['unsure'])} of them to double-check")
         bid = bid_from_rules(rules, tender_id, notes, text, self.client.model)
         bid["pages_without_rules"] = [n for f, n in dict.fromkeys((p.file, p.page) for p in pages) if (f, n) not in used]
         return bid
+
+    def _after_award(self, raw: Dict[str, Any], lines: Dict[int, Line]) -> Dict[str, Any]:
+        cited = self._cited(raw, lines)
+        if not cited or not text_of(raw.get("name")):
+            return {}
+        return {"label": f"After the award: {text_of(raw['name'], 80)}", "required_value": text_of(raw.get("asks")),
+                "quote": " ".join(l.text for l in cited)[:300], "page": cited[0].page}
+
+    def _look_up_limits(self, rules: List[Dict[str, Any]], pages: List[Page], lines: Dict[int, Line]) -> None:
+        """Fills in a limit that the rule only points to, such as "the validity stated in the tender"."""
+        open_rules = {i: r for i, r in enumerate(rules, start=1)
+                      if r["type"] != SPECIFICATION and not numbers_in(r["asks"]) and ELSEWHERE.search(r["asks"])}
+        batches: List[Tuple[Dict[int, Dict[str, Any]], List[Page]]] = []
+        for i, rule in open_rules.items():
+            by_name = {**rule, "asks": "", "find": []}  # the other words of the rule are about the rejection
+            wanted = [p for p in best_pages(by_name, pages, 4) if p.page != rule["page"] or p.file != rule["file"]][:3]
+            for batch_rules, batch_pages in batches:
+                new = [p for p in wanted if p not in batch_pages]
+                if sum(p.size for p in batch_pages + new) <= self.client.page_chars:
+                    batch_rules[i] = rule
+                    batch_pages += new
+                    break
+            else:
+                batches.append(({i: rule}, list(wanted)))
+        for n, (batch_rules, batch_pages) in enumerate(batches, start=1):
+            question = "Rules:\n" + "\n".join(f"Rule {i}: {r['name']}. {r['asks']}" for i, r in batch_rules.items())
+            try:
+                answer = self.client.ask(f"Look up limits stated elsewhere, {n} of {len(batches)}", WHERE_PROMPT,
+                                         f"{question}\n\nLines of the tender:\n{show(batch_pages)}")
+            except AnswerCutOff:
+                continue
+            shown = {l.number for p in batch_pages for l in p.lines}
+            for item in items_of(answer, "found"):
+                rule, asks = batch_rules.get(number_of(item.get("rule"))), text_of(item.get("asks"))
+                cited = [l for l in self._cited(item, lines) if l.number in shown]
+                limit = number_of(item.get("number"))
+                if not numbers_in(asks) and limit is not None:
+                    asks = f"{text_of(item.get('compare'))} {limit:g} {text_of(item.get('unit'), 30)}".strip()
+                numbers = numbers_in(asks)
+                if not rule or not cited or not numbers or not numbers <= numbers_in(" ".join(l.text for l in cited)):
+                    continue
+                compare = {"at least": "gte", "at most": "lte"}.get(text_of(item.get("compare")).lower())
+                rule["asks"] = f"{rule['asks']}: {asks} (page {cited[0].page})"
+                rule["quote"] = f"{rule['quote']} / Page {cited[0].page}: {' '.join(l.text for l in cited)}"[:600]
+                if compare and limit is not None and f"{limit:g}" in numbers:
+                    rule.update(op=compare, number=limit, unit=text_of(item.get("unit"), 30))
 
     def _missed_rows(self, rules: List[Dict[str, Any]], pages: List[Page], lines: Dict[int, Line]) -> List[Dict[str, Any]]:
         """Adds the numbered rows of a specification table that the AI passed over, word for word from the tender."""
@@ -295,7 +364,7 @@ class TenderAI(AuditEngine):
             for number in run:
                 if number not in known:
                     text = TABLE_ROW.match(lines[number].text).group(2)
-                    name, _, value = text.partition(" | ")  # the columns, where the PDF still shows them
+                    name, _, value = text.strip("| ").partition(" | ")  # the columns, where the PDF still shows them
                     rule = self._make_rule({"lines": [number], "name": name, "asks": value or text, "type": SPECIFICATION,
                                             "must": read[0]["must"], "group": read[0]["group"]}, lines)
                     if rule:
@@ -313,7 +382,7 @@ class TenderAI(AuditEngine):
                 before = lines.get(number - 1)
                 says.append((line, set(words_of(line.text + " " + (before.text if before else "")))))
         for rule in rules:
-            wanted = {w for w in words_of(rule["name"]) if len(w) > 3}
+            wanted = {w for w in words_of(rule["name"]) if len(w) > 3 and w not in FORM_WORDS}
             line = next((l for l, words in says if len(wanted) > 1 and wanted <= words), None)
             if line and rule["type"] != SPECIFICATION:
                 rule.update(reject=False, reject_quote="", unsure=True)
@@ -357,20 +426,35 @@ class TenderAI(AuditEngine):
         name = text_of(table.get("name"), 80)
         if not name or plain(name) == plain(EXAMPLE_NAME) or any(w not in known for w in words_of(name) if len(w) > 3):
             name = next((f"Table on page {p.page}" for p in pages if p.lines), "Table")
-        table = {**table, "name": name, "lines": [l.number for p in part for l in p.lines]}
+        table = {**table, "name": name, "lines": [l.number for p in part for l in p.lines],
+                 "printed": self._printed_numbers(pages)}
         rules: List[Dict[str, Any]] = []
         step = f"Read the table: {name}"
         for _ in range(2):  # the second time only for the lines that the first answer passed over
             read = {r["line"] for r in rules}
             left = [Page(p.file, p.page, [l for l in p.lines if l.number not in read]) for p in pages]
             for answer in self._read_rows(step, [p for p in left if p.lines]):
-                for row in answer.get("rows") if isinstance(answer.get("rows"), list) else []:
-                    if isinstance(row, list) and len(row) >= 3:
-                        rule = self._table_rule(row + [None] * (7 - len(row)), table, lines)
-                        if rule and rule["line"] not in read:
-                            rules.append(rule)
+                rows = answer.get("rows") if isinstance(answer.get("rows"), list) else []
+                rows = [row for row in rows if isinstance(row, list) and len(row) >= 3]
+                printed, shown = table["printed"], {l.number for p in pages for l in p.lines}
+                if rows and not any(number_of(row[0]) in shown for row in rows):
+                    # Some models give the number printed in the table instead of the number of the line.
+                    rows = [[printed.get(number_of(row[0]), row[0]), *row[1:]] for row in rows]
+                for row in rows:
+                    rule = self._table_rule(row + [None] * (7 - len(row)), table, lines)
+                    if rule and rule["line"] not in read:
+                        rules.append(rule)
             step = f"Look again for missed rows: {name}"
         return sorted(rules, key=lambda r: r["line"])
+
+    @staticmethod
+    def _printed_numbers(pages: List[Page]) -> Dict[int, int]:
+        """The line of each number printed in the table, leaving out numbers that are printed twice."""
+        found: Dict[int, List[int]] = {}
+        for line in (l for p in pages for l in p.lines):
+            if match := TABLE_ROW.match(line.text):
+                found.setdefault(int(match.group(1)), []).append(line.number)
+        return {printed: numbers[0] for printed, numbers in found.items() if len(numbers) == 1}
 
     def _table_rule(self, row: List[Any], table: Dict[str, Any], lines: Dict[int, Line]) -> Optional[Dict[str, Any]]:
         # Models can give the number of another line. The row is where its name is, and nowhere else.
@@ -421,6 +505,19 @@ class TenderAI(AuditEngine):
     def _around(line: Line, lines: Dict[int, Line]) -> str:
         return " ".join(lines[n].text for n in range(line.number - 2, line.number + 3) if n in lines)
 
+    @staticmethod
+    def _rejection(line: Line, lines: Dict[int, Line]) -> Tuple[str, bool]:
+        """What the tender says about rejection at this line, or in the heading of the list that the line is in,
+        and whether that leaves the decision to the buyer."""
+        heading = next((lines[n] for n in range(line.number - 1, line.number - 40, -1) if n in lines
+                        and lines[n].text.rstrip().endswith(":")), None)  # "A bid is rejected in these cases:"
+        near = [lines[n] for n in (line.number, line.number + 1, line.number - 1, line.number + 2, line.number - 2) if n in lines]
+        for at in near + ([heading] if heading and (heading.file, heading.page) == (line.file, line.page) else []):
+            before = lines[at.number - 1].text + " " if at.number - 1 in lines else ""
+            if REJECTION.search(at.text):
+                return f"{before}{at.text}", buyer_decides(before + at.text, len(before))
+        return "", False
+
     def _make_rule(self, raw: Dict[str, Any], lines: Dict[int, Line]) -> Optional[Dict[str, Any]]:
         cited = self._cited(raw, lines)
         name, asks = text_of(raw.get("name"), 90), text_of(raw.get("asks"))
@@ -428,7 +525,8 @@ class TenderAI(AuditEngine):
         if not cited or not name or text_of(raw.get("due")).lower() == "later":
             return None  # no line of the tender behind it, or nothing that a bid can show
         rejects = self._cited({"lines": raw.get("reject_line")}, lines)
-        says_so = any(REJECTION.search(self._around(l, lines)) for l in rejects)
+        wording, may = next((found for l in rejects if (found := self._rejection(l, lines))[0]), ("", False))
+        says_so = bool(wording) and not may
         kind = text_of(raw.get("type")).capitalize()
         limit = number_of(raw.get("number"))
         compare = {"at least": "gte", "at most": "lte"}.get(text_of(raw.get("compare")).lower())
@@ -438,7 +536,7 @@ class TenderAI(AuditEngine):
         return {
             "name": name, "type": kind if kind in RULE_TYPES else ELIGIBILITY, "asks": asks or text_of(quote, 200) or name,
             "must": raw.get("must") is not False, "reject": says_so,
-            "reject_quote": f"{rejects[0].text} (page {rejects[0].page})" if says_so else "",
+            "reject_quote": f"{wording} (page {rejects[0].page})" if says_so else "",
             "only_if": text_of(raw.get("only_if")), "op": compare if limit is not None else None,
             "number": limit if compare else None, "unit": text_of(raw.get("unit"), 30),
             "group": text_of(raw.get("group"), 60), "find": [text_of(f, 40) for f in find[:6]], "quote": quote[:600],
@@ -459,6 +557,19 @@ class TenderAI(AuditEngine):
             kept.update(reject=True, reject_quote=other["reject_quote"])
         kept["only_if"] = kept["only_if"] or other["only_if"]
 
+    @staticmethod
+    def _similar_together(listed: Dict[int, Dict[str, Any]]) -> List[int]:
+        words = {i: {w for w in words_of(r["name"]) if len(w) > 3 and w not in FORM_WORDS} for i, r in listed.items()}
+        left, order = list(listed), []
+        while left:
+            group = [left.pop(0)]
+            for i in group:  # grows while it is read, so that a whole chain of similar names is found
+                alike = [j for j in left if len(words[i] & words[j]) * 2 > min(len(words[i]), len(words[j])) > 0]
+                group += alike
+                left = [j for j in left if j not in alike]
+            order += group
+        return order
+
     def _merge(self, rules: List[Dict[str, Any]], notes: List[Dict[str, str]]) -> List[Dict[str, Any]]:
         unique: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         for rule in rules:
@@ -471,15 +582,26 @@ class TenderAI(AuditEngine):
         listed = {i: r for i, r in enumerate(rules, start=1) if r["type"] != SPECIFICATION}
         if len(listed) < 2:
             return rules
-        question = "Rules:\n" + "\n".join(
-            f"{i}. [{r['type']}] {r['name']}: {r['asks'][:160]}" + (" (rejects)" if r["reject"] else "")
-            for i, r in listed.items())
-        question += "\n\nNotes:\n" + "\n".join(
-            f"{i}. {n['label']}: {n['required_value'][:200]}" for i, n in enumerate(notes, start=1))
-        try:
-            answer = self.client.ask("Remove rules listed twice", MERGE_PROMPT, question[:int(self.client.page_chars * 1.5)])
-        except AnswerCutOff:
-            return rules
+        said = "\n\nNotes:\n" + "\n".join(
+            f"{i}. {n['label']}: {n['required_value'][:120]}" for i, n in enumerate(notes, start=1))
+        said = said[:self.client.page_chars // 2]
+        # A long list is asked in parts, with rules of similar names in the same part.
+        parts: List[List[str]] = [[]]
+        for i in self._similar_together(listed):
+            r = listed[i]
+            line = f"{i}. [{r['type']}] {r['name']}: {r['asks'][:160]}" + (" (rejects)" if r["reject"] else "")
+            if sum(len(l) + 1 for l in parts[-1]) + len(line) + len(said) > self.client.page_chars:
+                parts.append([])
+            parts[-1].append(line)
+        answer: Dict[str, List[Any]] = {"same": [], "drop": [], "reject": []}
+        for n, part in enumerate(parts, start=1):
+            step = "Remove rules listed twice" + (f", part {n} of {len(parts)}" if len(parts) > 1 else "")
+            try:
+                given = self.client.ask(step, MERGE_PROMPT, "Rules:\n" + "\n".join(part) + said)
+            except AnswerCutOff:
+                continue
+            for key, values in answer.items():
+                values += given[key] if isinstance(given.get(key), list) else []
 
         def ids(value: Any) -> List[int]:
             return [i for i in value if isinstance(i, int) and i in listed] if isinstance(value, list) else []
@@ -489,6 +611,9 @@ class TenderAI(AuditEngine):
             if i in listed and n and 1 <= n <= len(notes) and not listed[i]["reject"] and REJECTION.search(
                     notes[int(n) - 1]["quote"] + " " + notes[int(n) - 1]["required_value"]):
                 note = notes[int(n) - 1]
+                if buyer_decides(note["quote"] + " " + note["required_value"]):
+                    listed[i]["unsure"] = True
+                    continue
                 listed[i].update(reject=True, reject_quote=f"{note['quote']} (page {note['page']})")
         drop: set[int] = set()
         for group in answer.get("same") if isinstance(answer.get("same"), list) else []:
@@ -660,12 +785,16 @@ class TenderAI(AuditEngine):
                 continue
             where = f" ({f.file}, page {f.page})" if f.file else ""
             finding = f"{shown.rstrip('.')}. {f.why.rstrip('.')}{where}"
-            if rule["reject"] and (f.result == FAILS or f.result == NOT_FOUND and not unread):
+            # Only a paper can be missing. That nothing speaks of insolvency does not mean that the bidder is insolvent.
+            missing = f.result == NOT_FOUND and rule["type"] == DOCUMENT
+            if rule["reject"] and (f.result == FAILS or missing and not unread):
                 result.violations.append(Violation(rule["name"], f"{rule['asks']} (tender, page {rule['page']})", finding))
             elif rule["type"] == SPECIFICATION and f.result == NOT_FOUND:
                 unanswered.append(rule["name"])
             else:
-                if rule["reject"] and f.result == NOT_FOUND:
+                if rule["reject"] and f.result == NOT_FOUND and not missing:
+                    finding += ". Not disqualified, because the papers do not show that the bidder breaks this rule"
+                elif rule["reject"] and missing:
                     finding += f". Not disqualified, because these could not be read: {', '.join(unread[:5])}"
                 result.review_flags.append(Violation(rule["name"], f"{rule['asks']} (tender, page {rule['page']})", finding))
         if unanswered:
