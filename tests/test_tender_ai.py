@@ -321,3 +321,36 @@ def test_a_table_that_the_ai_ends_too_early_is_read_to_the_end_of_the_page():
     args = [tender_ai.Page("t.pdf", 1, lines)], {l.number: l for l in lines}
     assert len(engine._read_table({"name": "Property", "first_line": 1, "last_line": 4}, *args)) == 8
     assert len(engine._read_table({"name": "Property", "first_line": 1, "last_line": 4}, *args, 6)) == 5
+
+
+def page_and_lines(*texts):
+    lines = [tender_ai.Line(i, t, "t.pdf", 1) for i, t in enumerate(texts, start=1)]
+    return tender_ai.Page("t.pdf", 1, lines), {l.number: l for l in lines}
+
+
+def test_table_rows_that_the_ai_passed_over_are_added_from_the_tender():
+    page, lines = page_and_lines("SPECIFICATIONS", *[f"{i} Property{i} {i}0 mm" for i in range(1, 7)], "Electrical",
+                                 "7 Video Rate 50/60 Hz", "8 Input Power 100-240 VAC", "3 years is the usual period")
+    engine = tender_ai.TenderAI(FakeClient({}))
+    read = [engine._make_rule({"lines": [n], "name": f"Property{n - 1}", "asks": f"{n - 1}0 mm", "type": "specification"}, lines)
+            for n in range(2, 8)]
+    rules = engine._missed_rows(read, [page], lines)
+    assert [r["asks"] for r in rules[6:]] == ["Video Rate 50/60 Hz", "Input Power 100-240 VAC"]
+
+
+def test_a_rule_that_the_ai_wants_to_drop_stays_and_is_marked():
+    client = FakeClient({})
+    client.ask = lambda *a, **k: {"drop": [1], "same": [], "reject": []}
+    engine = tender_ai.TenderAI(client)
+    _, lines = page_and_lines("Declaration of blacklisting", "Copy of the licence")
+    rules = [engine._make_rule({"lines": [n], "name": lines[n].text, "asks": "", "type": "document"}, lines) for n in lines]
+    assert [r["unsure"] for r in engine._merge(rules, [])] == [True, False]
+
+
+def test_a_form_that_another_page_calls_not_applicable_does_not_reject():
+    engine = tender_ai.TenderAI(FakeClient({}))
+    _, lines = page_and_lines("Integrity Pact (IP) Not Applicable", "Bids without the signed Integrity Pact will be rejected")
+    rule = engine._make_rule({"lines": [2], "name": "Integrity Pact", "asks": "signed pact", "type": "document", "reject_line": 2}, lines)
+    assert rule["reject"]
+    engine._mark_not_applicable([rule], lines)
+    assert (rule["reject"], rule["unsure"]) == (False, True)
