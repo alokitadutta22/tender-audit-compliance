@@ -126,6 +126,7 @@ REJECTION = re.compile(r"reject|disqualif|ineligib|not (?:be )?(?:eligible|consi
 
 
 NOT_APPLICABLE = re.compile(r"not\s*applicable", re.I)
+CONDITION = re.compile(r"\b(?:where|when|if|in cases?|unless)\b", re.I)  # "in case the Code is not applicable"
 TABLE_ROW = re.compile(r"\s*(\d{1,3})[.)]?\s+(\S.*\S)\s*$")  # "13 Video Rate 50/60 Hz"
 EXAMPLE_NAME = "the item, in the words of the text"  # as in RULES_PROMPT
 
@@ -275,7 +276,8 @@ class TenderAI(AuditEngine):
 
     def _missed_rows(self, rules: List[Dict[str, Any]], pages: List[Page], lines: Dict[int, Line]) -> List[Dict[str, Any]]:
         """Adds the numbered rows of a specification table that the AI passed over, word for word from the tender."""
-        known = {r["line"] for r in rules}
+        # A rule can point to a row that it is not about, so its name has to be in that row too.
+        known = {r["line"] for r in rules if set(words_of(r["name"])) & set(words_of(lines[r["line"]].text))}
         added = []
         for page in pages:
             found = {l.number: int(m.group(1)) for l in page.lines if (m := TABLE_ROW.match(l.text))}
@@ -307,7 +309,7 @@ class TenderAI(AuditEngine):
         """A form for something can be in the tender although another page says that it does not apply."""
         says = []
         for number, line in lines.items():
-            if NOT_APPLICABLE.search(line.text):
+            if NOT_APPLICABLE.search(line.text) and not CONDITION.search(line.text):
                 before = lines.get(number - 1)
                 says.append((line, set(words_of(line.text + " " + (before.text if before else "")))))
         for rule in rules:
@@ -379,6 +381,11 @@ class TenderAI(AuditEngine):
             if not places:
                 return None
             row = [places[0], *row[1:]]
+        # A value with a number that is not in this row was taken from another one.
+        at = self._cited({"lines": row[0]}, lines)
+        printed = TABLE_ROW.match(at[0].text) if at else None
+        if printed and wanted & set(words_of(at[0].text)) and not numbers_in(text_of(row[2])) <= numbers_in(at[0].text):
+            row = [row[0], row[1], printed.group(2).replace(" | ", ": "), "", None, "", *row[6:]]
         return self._make_rule({
             "group": table.get("name"), "lines": row[0], "name": row[1], "asks": row[2], "compare": row[3], "number": row[4], "unit": row[5],
             "type": SPECIFICATION, "must": table.get("must") is not False and row[6] is not False,
@@ -441,6 +448,11 @@ class TenderAI(AuditEngine):
         }
 
     @staticmethod
+    def _alike(one: Dict[str, Any], other: Dict[str, Any]) -> bool:
+        a, b = ({w for w in words_of(rule["name"]) if len(w) > 2} for rule in (one, other))
+        return len(a & b) * 2 >= min(len(a), len(b))
+
+    @staticmethod
     def _join(kept: Dict[str, Any], other: Dict[str, Any]) -> None:
         """Keeps what matters for the verdict when two rules are the same."""
         if other["reject"] and not kept["reject"]:
@@ -482,12 +494,15 @@ class TenderAI(AuditEngine):
         for group in answer.get("same") if isinstance(answer.get("same"), list) else []:
             keep, *others = [i for i in ids(group) if i not in drop] or [0]
             for i in others:
-                if i != keep:
+                if i != keep and not self._alike(listed[keep], listed[i]):
+                    listed[i]["unsure"] = True
+                elif i != keep:
                     self._join(listed[keep], listed[i])
                     drop.add(i)
         # Small models want to drop real rules too. A rule too many is seen by the person who confirms the list,
         # a missing one is not, so only repeats are taken out here.
         doubtful = [i for i in ids(answer.get("drop")) if i not in drop]
+        doubtful = [i for i in doubtful if not listed[i]["reject"]]
         for i in doubtful:
             listed[i]["unsure"] = True
         if drop:

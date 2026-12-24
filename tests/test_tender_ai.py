@@ -354,3 +354,21 @@ def test_a_form_that_another_page_calls_not_applicable_does_not_reject():
     assert rule["reject"]
     engine._mark_not_applicable([rule], lines)
     assert (rule["reject"], rule["unsure"]) == (False, True)
+
+
+def test_a_value_taken_from_another_row_is_replaced_by_the_row_itself():
+    _, lines = page_and_lines("2 Size (Inch) | 85", "3 Resolution | 3840 x 2160")
+    engine = tender_ai.TenderAI(FakeClient({}))
+    table = {"name": "Display", "lines": [1, 2]}
+    assert engine._table_rule([1, "Size (Inch)", "3840 x 2160", "", None, "", True], table, lines)["asks"] == "Size (Inch): 85"
+    assert engine._table_rule([2, "Resolution", "3840 x 2160", "", None, "", True], table, lines)["asks"] == "3840 x 2160"
+
+
+def test_rules_with_different_names_are_not_removed_as_repeats():
+    client = FakeClient({})
+    client.ask = lambda *a, **k: {"drop": [], "same": [[1, 2], [3, 4]], "reject": []}
+    engine = tender_ai.TenderAI(client)
+    names = ["Blacklisting declaration", "Copy of PAN card", "OEM authorisation", "OEM authorisation letter"]
+    _, lines = page_and_lines(*names)
+    rules = [engine._make_rule({"lines": [n], "name": lines[n].text, "asks": "", "type": "document"}, lines) for n in lines]
+    assert [r["name"] for r in engine._merge(rules, [])] == names[:3]
