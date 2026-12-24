@@ -121,17 +121,20 @@ def test_vendor_that_shows_proof_is_responsive():
     assert result.score == 75  # three of four; the tasting menu is only desirable
 
 
+NO_LICENCE = OFFER.replace("FSSAI food licence Lic. 1234 in our name", "About our company")
+
+
 def test_missing_paper_disqualifies_only_if_the_tender_says_so():
     checks = {k: v for k, v in GOOD.items() if k != "FSSAI licence"}
-    assert audit(OFFER, checks).disqualified
-    result = audit(OFFER, checks, edit=lambda rules: rules[0].update(reject=False))
+    assert audit(NO_LICENCE, checks).disqualified
+    result = audit(NO_LICENCE, checks, edit=lambda rules: rules[0].update(reject=False))
     assert not result.disqualified
     assert [f.title for f in result.review_flags] == ["FSSAI licence"]
 
 
 def test_unreadable_page_prevents_disqualification():
     checks = {k: v for k, v in GOOD.items() if k != "FSSAI licence"}
-    result = audit(OFFER + "--- PAGE 3 ---\n[Page could not be read]", checks)
+    result = audit(NO_LICENCE + "--- PAGE 3 ---\n[Page could not be read]", checks)
     assert not result.disqualified
     assert "offer.pdf, page 3" in result.review_flags[0].finding
 
@@ -429,3 +432,32 @@ def test_a_condition_that_no_paper_mentions_goes_to_a_person():
     result = audit(OFFER, {**checks, "Meals a day": {"result": "fails", "value": "650", "at": "650 meals"}},
                    edit=lambda rules: rules[1].update(reject=True, op=None))
     assert result.disqualified
+
+
+def test_a_paper_whose_title_is_in_the_bid_is_not_called_missing():
+    checks = {k: v for k, v in GOOD.items() if k != "FSSAI licence"}
+    offer = OFFER.replace("FSSAI food licence Lic. 1234 in our name", "ANNEXURE 2\nFSSAI licence")
+    result = audit(offer, checks)
+    assert not result.disqualified
+    assert [f.title for f in result.review_flags] == ["FSSAI licence"] and "please check" in result.review_flags[0].finding
+
+
+def test_the_tenders_sentences_are_recognised_in_a_scan():
+    tender = tender_ai.TenderText("The bidder shall submit a specific authorisation form\nissued by the maker for the 6 offered goods.")
+    assert "Tho bidder shall submit a specific authorisation form issued by the maker" in tender
+    assert "The bidder shall submit a specific authorisation form issued by 9 makers" not in tender
+    assert "We supply goods made by Acme and have attached their signed letter to this offer" not in tender
+
+
+def test_a_rule_without_an_answer_never_disqualifies():
+    client = FakeClient({})
+    ask = client.ask
+    client.ask = lambda step, system, question: {"answers": []} if system == tender_ai.CHECK_PROMPT else ask(step, system, question)
+    engine = tender_ai.TenderAI(client)
+    result = engine.analyze_vendor("Annapurna", {"offer.pdf": NO_LICENCE}, {}, engine.parse_master_bid(CATERING))
+    assert not result.disqualified and "not checked" in result.review_flags[0].finding
+
+
+def test_a_title_is_found_when_it_is_written_apart():
+    page, _ = page_and_lines("ANNEXURE-V", "DECLARATION OF BLACK LISTING")
+    assert tender_ai.headed(page, "Blacklisting declaration") and not tender_ai.headed(page, "Insolvency declaration")

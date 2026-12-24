@@ -122,6 +122,7 @@ class Finding:
     why: str = ""
     file: str = ""
     page: int = 1
+    answered: bool = True
 
 
 # A bid is only disqualified by a rule if the line that the AI names for it speaks of rejection. In any other
@@ -163,7 +164,37 @@ def numbers_in(text: str) -> set[str]:
             for n in re.findall(r"\d[\d,]*(?:\.\d+)?", text)}
 
 
-def pages_of(name: str, text: str, first_number: int = 1, tender_lines: frozenset = frozenset(),
+def pairs_in(text: str) -> List[Tuple[str, str]]:
+    words = words_of(text)
+    return list(zip(words, words[1:]))
+
+
+class TenderText:
+    """Recognises the tender's own sentences in a bidder's papers, also when a scan has misread letters or broken lines."""
+
+    def __init__(self, text: str = ""):
+        self.lines = {plain(l) for l in re.split(r"[\n\f]", text) if len(plain(l)) >= 12}
+        self.pairs, self.numbers = set(pairs_in(text)), numbers_in(text)
+
+    def __contains__(self, line: str) -> bool:
+        if plain(line) in self.lines:
+            return True
+        pairs = pairs_in(line)
+        known = sum(pair in self.pairs for pair in pairs)
+        # A short line, or one with a number that is not in the tender, can be the bidder's answer.
+        return len(pairs) >= 6 and known >= 0.7 * len(pairs) and numbers_in(line) <= self.numbers
+
+
+def headed(page: Page, name: str) -> bool:
+    """Whether the name of a paper is at the top of this page, as on a form or declaration."""
+    wanted = {w for w in words_of(name) if w not in ("of", "and", "the", "for")}
+    top = [l.text for l in page.lines[:10] if len(l.text) < 160]
+    words, joined = {w for text in top for w in words_of(text)}, " ".join(plain(text) for text in top)
+    found = sum(w in words or len(w) > 6 and w in joined for w in wanted)  # "blacklisting" is also "BLACK LISTING"
+    return len(wanted) > 1 and found * 3 >= len(wanted) * 2
+
+
+def pages_of(name: str, text: str, first_number: int = 1, tender: Optional[TenderText] = None,
              longest: int = 4000) -> List[Page]:
     """Splits the text of one file into pages of numbered lines. A very long page becomes several entries."""
     parts = re.split(r"--- PAGE (\d+) ---", text)
@@ -180,7 +211,7 @@ def pages_of(name: str, text: str, first_number: int = 1, tender_lines: frozense
                     pages.append(page)
                     page = Page(name, page_number, [])
                 page.lines.append(Line(number, line[start:start + 1000], name, page_number,
-                                       len(key) >= 12 and key in tender_lines))
+                                       tender is not None and line in tender))
                 number += 1
         if page.lines:
             pages.append(page)
@@ -641,10 +672,10 @@ class TenderAI(AuditEngine):
 
     def analyze_vendor(self, name: str, files: Dict[str, str], errors: Dict[str, Optional[str]],
                        bid: Dict[str, Any]) -> VendorResult:
-        tender_lines = frozenset(plain(l) for l in re.split(r"[\n\f]", bid.get("raw", "")) if len(plain(l)) >= 12)
+        tender = TenderText(bid.get("raw", ""))
         pages: List[Page] = []
         for file, text in files.items():
-            pages += pages_of(file, text or "", pages[-1].lines[-1].number + 1 if pages else 1, tender_lines)
+            pages += pages_of(file, text or "", pages[-1].lines[-1].number + 1 if pages else 1, tender)
         kinds = self._name_files(name, files, pages)
         result = VendorResult(name=name, inventory=[
             InventoryItem(f, kinds.get(f, "Unclear"), self.assess_readability(t, errors.get(f))) for f, t in files.items()])
@@ -661,6 +692,14 @@ class TenderAI(AuditEngine):
         for i, finding in self._check(f"Second look, {name}", again, pages, per_rule=5, at_once=4).items():
             if finding.result != NOT_FOUND:
                 findings[i] = finding
+
+        for f in findings.values():
+            forms = [p for p in pages if headed(p, f.rule["name"])] if f.rule["type"] == DOCUMENT and f.result == NOT_FOUND else []
+            if forms:
+                # Signatures, stamps and handwriting are not in the text, so this paper cannot be called missing.
+                places = ", ".join(dict.fromkeys(f"{p.file} page {p.page}" for p in forms[:4]))
+                f.result, f.file, f.page = UNSURE, forms[0].file, forms[0].page
+                f.why = f"Pages with this title are in the papers ({places}), please check that it is filled in and signed. The AI said: {f.why}"
 
         self._fill(result, [findings[r["id"]] for r in rules], unread)
         result.make_model, result.commercial_details = (
@@ -721,7 +760,7 @@ class TenderAI(AuditEngine):
             answer = self.client.ask(step, CHECK_PROMPT, f"Rules:\n{asked}\n\nPages of this bidder:\n{show(pages)}")
         except AnswerCutOff:
             if len(rules) == 1:
-                return {rules[0]["id"]: Finding(rules[0], NOT_FOUND, why="The AI gave no usable answer")}
+                return {rules[0]["id"]: Finding(rules[0], NOT_FOUND, why="The AI gave no usable answer", answered=False)}
             half = len(rules) // 2
             return {**self._check_batch(step + "a", rules[:half], pages), **self._check_batch(step + "b", rules[half:], pages)}
         lines = {l.number: l for p in pages for l in p.lines}
@@ -732,7 +771,7 @@ class TenderAI(AuditEngine):
                pages: List[Page]) -> Finding:
         """Accepts the AI's answer only as far as the lines it names support it."""
         if raw is None:
-            return Finding(rule, NOT_FOUND, why="The AI gave no answer")
+            return Finding(rule, NOT_FOUND, why="The AI gave no answer", answered=False)
         said, why = text_of(raw.get("result")).lower().replace(" ", "_"), text_of(raw.get("why"))
         cited = self._cited(raw, lines)
         if said not in (MEETS, FAILS, "not_applicable") or not cited:
@@ -743,7 +782,7 @@ class TenderAI(AuditEngine):
         found = Finding(rule, said, value, why, place.file, place.page)
         if not own:
             page = next(p for p in pages if place in p.lines)
-            if rule["type"] == DOCUMENT and said == MEETS and len(page.own_lines) >= 3:
+            if rule["type"] == DOCUMENT and said == MEETS and len(page.own_lines) >= 3 and headed(page, rule["name"]):
                 return found  # the tender's form, filled in
             found.result, found.value = NOT_FOUND, ""
             found.why = "Only the tender's own words are on the page, with no answer from the bidder"
@@ -786,13 +825,15 @@ class TenderAI(AuditEngine):
             where = f" ({f.file}, page {f.page})" if f.file else ""
             finding = f"{shown.rstrip('.')}. {f.why.rstrip('.')}{where}"
             # Only a paper can be missing. That nothing speaks of insolvency does not mean that the bidder is insolvent.
-            missing = f.result == NOT_FOUND and rule["type"] == DOCUMENT
+            missing = f.result == NOT_FOUND and rule["type"] == DOCUMENT and f.answered
             if rule["reject"] and (f.result == FAILS or missing and not unread):
                 result.violations.append(Violation(rule["name"], f"{rule['asks']} (tender, page {rule['page']})", finding))
             elif rule["type"] == SPECIFICATION and f.result == NOT_FOUND:
                 unanswered.append(rule["name"])
             else:
-                if rule["reject"] and f.result == NOT_FOUND and not missing:
+                if rule["reject"] and f.result == NOT_FOUND and not f.answered:
+                    finding += ". Not disqualified, because this was not checked"
+                elif rule["reject"] and f.result == NOT_FOUND and not missing:
                     finding += ". Not disqualified, because the papers do not show that the bidder breaks this rule"
                 elif rule["reject"] and missing:
                     finding += f". Not disqualified, because these could not be read: {', '.join(unread[:5])}"
