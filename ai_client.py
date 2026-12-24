@@ -200,6 +200,6 @@ class AIClient:
         r = self._post(f"{self.base_url}/api/chat", {
             "model": self.model, "messages": messages, "stream": False, "format": "json",
             "options": {"temperature": 0, "num_ctx": 8192, "num_predict": self.answer_tokens},
-        }, {}, 1800)
+        }, {}, 3600)
         entry.update(tokens_in=r.get("prompt_eval_count", 0), tokens_out=r.get("eval_count", 0))
         return r["message"]["content"], r.get("done_reason") == "length"
