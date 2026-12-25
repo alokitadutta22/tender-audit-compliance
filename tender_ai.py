@@ -123,6 +123,7 @@ class Finding:
     file: str = ""
     page: int = 1
     answered: bool = True
+    below_limit: bool = False  # the bidder's number was compared with the tender's limit, and misses it
 
 
 # A bid is only disqualified by a rule if the line that the AI names for it speaks of rejection. In any other
@@ -798,6 +799,7 @@ class TenderAI(AuditEngine):
         number, limit = number_of(raw.get("number")), rule.get("number")
         if rule.get("op") in ("gte", "lte") and number is not None and limit is not None:
             enough = number >= limit if rule["op"] == "gte" else number <= limit
+            found.below_limit = not enough and said == FAILS
             if enough != (said == MEETS):
                 found.result = UNSURE
                 found.why = f"The AI said it {said} the rule, but {number:g} against {limit:g} {rule['unit']} says otherwise"
@@ -826,12 +828,16 @@ class TenderAI(AuditEngine):
             finding = f"{shown.rstrip('.')}. {f.why.rstrip('.')}{where}"
             # Only a paper can be missing. That nothing speaks of insolvency does not mean that the bidder is insolvent.
             missing = f.result == NOT_FOUND and rule["type"] == DOCUMENT and f.answered
-            if rule["reject"] and (f.result == FAILS or missing and not unread):
+            # Models take clauses of forms and of other tenders for the bidder's own statement. So when the AI says
+            # that a rule without a number is broken, a person decides.
+            if rule["reject"] and (f.result == FAILS and f.below_limit or missing and not unread):
                 result.violations.append(Violation(rule["name"], f"{rule['asks']} (tender, page {rule['page']})", finding))
             elif rule["type"] == SPECIFICATION and f.result == NOT_FOUND:
                 unanswered.append(rule["name"])
             else:
-                if rule["reject"] and f.result == NOT_FOUND and not f.answered:
+                if rule["reject"] and f.result == FAILS:
+                    finding += ". The tender rejects such a bid. Please read the page and decide"
+                elif rule["reject"] and f.result == NOT_FOUND and not f.answered:
                     finding += ". Not disqualified, because this was not checked"
                 elif rule["reject"] and f.result == NOT_FOUND and not missing:
                     finding += ". Not disqualified, because the papers do not show that the bidder breaks this rule"

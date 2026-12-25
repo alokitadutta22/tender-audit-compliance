@@ -429,9 +429,13 @@ def test_a_condition_that_no_paper_mentions_goes_to_a_person():
     checks = {k: v for k, v in GOOD.items() if k != "Meals a day"}
     result = audit(OFFER, checks, edit=lambda rules: rules[1].update(reject=True))
     assert not result.disqualified and [f.title for f in result.review_flags] == ["Meals a day"]
-    result = audit(OFFER, {**checks, "Meals a day": {"result": "fails", "value": "650", "at": "650 meals"}},
-                   edit=lambda rules: rules[1].update(reject=True, op=None))
-    assert result.disqualified
+
+
+def test_only_a_missed_limit_disqualifies_when_the_ai_says_that_a_rule_is_broken():
+    says = {**GOOD, "Meals a day": {"result": "fails", "value": "650", "number": 650, "at": "650 meals"}}
+    assert audit(OFFER, says, edit=lambda rules: rules[1].update(reject=True, number=700)).disqualified
+    result = audit(OFFER, says, edit=lambda rules: rules[1].update(reject=True, op=None, number=None))
+    assert not result.disqualified and "decide" in result.review_flags[0].finding
 
 
 def test_a_paper_whose_title_is_in_the_bid_is_not_called_missing():
