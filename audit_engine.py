@@ -94,6 +94,7 @@ def write_engine_log(message: str) -> None:
 # ===========================================================================
 STATUS_RESPONSIVE = "Responsive"
 STATUS_DISQUALIFIED = "Disqualified"
+STATUS_REVIEW = "Needs Review"  # nothing rejects the bid, but a person has to settle open points first
 
 MAF_VALID = "Found (Valid)"
 MAF_INVALID = "Invalid / Non-Compliant"
@@ -2509,6 +2510,8 @@ class AuditEngine:
             bits.append("Data lacking on " + param)
         return "Responsive:\n" + "\n".join(f"• {b}" for b in bits)
 
+    PREFERRED_NOTE = " &mdash; the 30% preferred weighting separates them"
+
     def rank_and_explain(self, results: List[VendorResult]) -> List[str]:
         responsive = [r for r in results if not r.disqualified]
         responsive.sort(key=lambda x: x.score, reverse=True)
@@ -2570,7 +2573,7 @@ class AuditEngine:
             lead += (f"<div style='background: rgba(59,130,246,0.06); border: 1px solid rgba(59,130,246,0.2); "
                      f"border-left: 3px solid var(--blue); padding: 10px 14px; border-radius: 6px; font-size: 13px;'>"
                      f"On preferred/desirable features <b>{html.escape(hi.name)}</b> met <b>{pref_hi}</b> vs "
-                     f"<b>{html.escape(lo.name)}</b>'s <b>{pref_lo}</b> &mdash; the 30% preferred weighting separates them."
+                     f"<b>{html.escape(lo.name)}</b>'s <b>{pref_lo}</b>{self.PREFERRED_NOTE}."
                      f"</div>")
                      
         return lead

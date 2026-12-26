@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from ai_client import AIClient, AnswerCutOff
-from audit_engine import (READ_CORRUPT, STATUS_DISQUALIFIED, AuditEngine, InventoryItem, PQCResult, SpecResult,
+from audit_engine import (READ_CORRUPT, STATUS_DISQUALIFIED, STATUS_REVIEW, AuditEngine, InventoryItem, PQCResult, SpecResult,
                           VendorResult, Violation)
 
 ELIGIBILITY, DOCUMENT, SPECIFICATION, INFORMATION = "Eligibility", "Document", "Specification", "Information"
@@ -38,16 +38,16 @@ tables: every table or numbered list with more than 5 entries that describes the
 List each requirement once. A certificate that proves an eligibility requirement belongs in that rule's "asks", not in a second rule.
 due: "later" for whatever the winner does or sends after the award, such as a performance guarantee, invoices, delivery or warranty service.
 must: false when the text calls it preferred, desirable or optional. List those too.
-reject_line: the number of the line which says in words that a bid without this is rejected or disqualified. That something is mandatory is not enough. 0 if no line says so.
+reject_line: the number of the line which says in words that a bid without this is rejected or disqualified, or that this is a prerequisite for qualifying. That something is mandatory is not enough. 0 if no line says so.
 only_if: the condition, when the rule applies to some bidders only, or who is exempt from it. Otherwise "". An exemption is never a rule of its own.
-compare, number, unit: only for a limit on one number. Write the number out in full in the unit you give.
+compare, number, unit: only for a limit on one number. What the goods must be able to reach or withstand, as in "works in heat of up to 50 degrees", is "at least 50". Write the number out in full in the unit you give.
 find: 2 to 5 words or phrases, including synonyms and the full form of abbreviations, that a bidder's proof would contain.
 notes: facts of the tender that decide how bids are judged, such as the evaluation method, relaxations that do or do not apply, or a general statement on which bids are rejected.
 Leave out what a bidder merely may do, how the buyer will act or calculate, general duties such as honesty, instructions on using the website, and the wording of empty forms. If the text has no such requirements, return empty lists. Write names in plain words and keep every text short."""
 
 TABLE_PROMPT = """These lines of a tender list the specifications of what is to be supplied or done. Turn every entry into one rule, in the same order, without leaving any out. Answer with one JSON object:
 {"rows": [[31, "Flow rate", "At least 40 litres per minute", "at least", 40, "litres per minute", true]]}
-Each row: the number of its line, a short name, what is asked with every number and unit, then "at least", "at most" or "" for a limit on one number, that number or null, its unit, and false if the entry itself is optional or preferred, otherwise true.
+Each row: the number of its line, a short name, what is asked with every number and unit, then "at least", "at most" or "" for a limit on one number (what the goods must be able to reach or withstand, as in "works in heat of up to 50 degrees", is "at least"), that number or null, its unit, and false if the entry itself is optional or preferred, otherwise true.
 Entries without a number, such as "Seal: mechanical" or "Test certificate: with each unit", count too.
 When the text covers several items, say in the name which one is meant. Skip headings and lines that ask for nothing.
 If the lines do not describe what is to be supplied, such as a form for the bidder's details or a list of banks, answer {"rows": []}."""
@@ -129,7 +129,7 @@ class Finding:
 # A bid is only disqualified by a rule if the line that the AI names for it speaks of rejection. In any other
 # case the rule is listed for a person to double-check. This is about wording, not about what a tender asks for.
 REJECTION = re.compile(r"reject|disqualif|ineligib|not (?:be )?(?:eligible|considered|entertained|accepted|evaluated)|"
-                       r"non-?responsive|cancell?ed|debarred|ignored|निरस्त|अस्वीकार|अयोग्य", re.I)
+                       r"non-?responsive|pre-?requisite|cancell?ed|debarred|ignored|निरस्त|अस्वीकार|अयोग्य", re.I)
 
 
 # Wording that leaves the decision to the buyer. A person decides then, not the app.
@@ -137,6 +137,11 @@ MAY_REJECT = re.compile(r"\bliable\b|\bmay\b|\bcan be\b|\brights? to\b", re.I)
 # A rule whose limit is written in another place: "not less than the validity stated in the tender document"
 ELSEWHERE = re.compile(r"(?:stated|specified|prescribed|mentioned|given|required|defined|indicated)\s+(?:\w+\s+){0,3}"
                        r"(?:tender|nit|bid document|rfp|rfq|enquiry)", re.I)
+CLAUSE = re.compile(r"\s*(\d{1,2}(?:\.\d{1,2})+)[.)]?\s+(\S.{3,})")  # "5.2 Operating Temperature: ..."
+# "must operate up to 60 degC" is a limit that the goods have to reach, although it sounds like a maximum
+REACH = r"\b(?:operat|work|function|withstand|support|perform|run|rated|handl|carr)\w*\b[^.;]{{0,40}}\bup\s?to\s+{0}\b"
+AT_LEAST = r"\b(?:minimum(?: of)?|at least|not less than|no less than|not below)\b[^.;\d]{0,40}"
+AT_MOST = r"\b(?:maximum(?: of)?|at most|not more than|no more than|not exceed(?:ing)?|not above|within)\b[^.;\d]{0,40}"
 FORM_WORDS = {"submission", "submit", "submitted", "signed", "signing", "stamped", "format", "form", "document", "copy",
               "declaration", "certificate", "undertaking", "proforma", "required", "requirement"}
 NOT_APPLICABLE = re.compile(r"not\s*applicable", re.I)
@@ -158,6 +163,18 @@ def plain(text: str) -> str:
 def words_of(text: str) -> List[str]:
     # A plain cut of plural endings is enough to match "certificates" with "certificate".
     return [w[:-1] if len(w) > 4 and w.endswith("s") else w for w in re.findall(r"[^\W_]{2,}", text.lower())]
+
+
+def limit_in(text: str) -> Tuple[Optional[str], Optional[float]]:
+    """The limit that a sentence with a single number states in words, for when the AI does not name it."""
+    found = numbers_in(text)
+    if len(found) != 1:
+        return None, None
+    number = found.pop()
+    printed = r"(?<![\d.,])\d[\d,.]*"
+    if re.search(REACH.format(printed), text, re.I) or re.search(AT_LEAST + printed, text, re.I):
+        return "gte", float(number)
+    return ("lte", float(number)) if re.search(AT_MOST + printed, text, re.I) else (None, None)
 
 
 def numbers_in(text: str) -> set[str]:
@@ -182,8 +199,11 @@ class TenderText:
             return True
         pairs = pairs_in(line)
         known = sum(pair in self.pairs for pair in pairs)
-        # A short line, or one with a number that is not in the tender, can be the bidder's answer.
-        return len(pairs) >= 6 and known >= 0.7 * len(pairs) and numbers_in(line) <= self.numbers
+        # A short line, one with a number that is not in the tender, or one made up largely of values
+        # ("Ports: 48 x 1G plus 4 x 40G") can be the bidder's answer.
+        words = words_of(line)
+        values = sum(any(c.isdigit() for c in w) for w in words)
+        return len(pairs) >= 6 and known >= 0.7 * len(pairs) and values * 4 < len(words) and numbers_in(line) <= self.numbers
 
 
 def headed(page: Page, name: str) -> bool:
@@ -268,6 +288,8 @@ def items_of(answer: Dict[str, Any], key: str) -> List[Dict[str, Any]]:
 class TenderAI(AuditEngine):
     """Same interface as the engine with fixed rules, so that the pages of the app work with both."""
 
+    PREFERRED_NOTE = ""  # here every rule counts the same
+
     def __init__(self, client: AIClient):
         super().__init__()
         self.client = client
@@ -320,6 +342,7 @@ class TenderAI(AuditEngine):
                         tender_id = value
         notes = [n for n in notes if n]
         rules = self._missed_rows(rules, pages, lines)
+        rules = self._missed_clauses(rules, pages, lines)
         rules = self._merge(rules, notes)
         self._look_up_limits(rules, pages, lines)
         self._mark_not_applicable(rules, lines)
@@ -419,6 +442,34 @@ class TenderAI(AuditEngine):
             if line and rule["type"] != SPECIFICATION:
                 rule.update(reject=False, reject_quote="", unsure=True)
                 self.client.log.add("note", text=f"{rule['name']}: page {line.page} says that this is not applicable, please check")
+
+    def _missed_clauses(self, rules: List[Dict[str, Any]], pages: List[Page], lines: Dict[int, Line]) -> List[Dict[str, Any]]:
+        """Adds a numbered clause that the AI passed over, when it read most of the others: 5.1, 5.3 and 5.4 but not 5.2."""
+        added = []
+        for page in pages:
+            starts = [(l.number, m) for l in page.lines if (m := CLAUSE.match(l.text))]
+            ends = [n for n, _ in starts[1:]] + [page.lines[-1].number + 1]
+            series: Dict[str, List[Tuple[int, int, str]]] = {}
+            for (first, match), end in zip(starts, ends):
+                series.setdefault(match.group(1).rsplit(".", 1)[0], []).append((first, end, match.group(2)))
+            for clauses in series.values():
+                read = {first: r for first, end, _ in clauses for r in rules
+                        if r["file"] == page.file and any(first <= n < end for n in r.get("lines", [r["line"]]))}
+                if len(clauses) < 3 or len(read) * 2 < len(clauses):
+                    continue
+                like = next(iter(read.values()))
+                for first, end, text in clauses:
+                    name = text.split(":")[0] if ":" in text[:60] else " ".join(text.split()[:7])
+                    if first in read or any(r["page"] == page.page and set(words_of(name)) <= set(words_of(r["name"])) for r in rules):
+                        continue  # the AI can have read it and named the line beside it
+                    whole = list(range(first, min(end, first + 3)))
+                    rule = self._make_rule({"lines": whole, "name": name, "type": like["type"], "must": like["must"],
+                                            "asks": " ".join([text] + [lines[n].text for n in whole[1:]])}, lines)
+                    if rule:
+                        added.append({**rule, "unsure": True})
+        if added:
+            self.client.log.add("note", text=f"Added {len(added)} numbered clauses that the AI passed over: " + "; ".join(r["name"] for r in added))
+        return rules + added
 
     def _in_parts(self, pages: List[Page]) -> List[List[Page]]:
         parts: List[List[Page]] = []
@@ -550,12 +601,29 @@ class TenderAI(AuditEngine):
                 return f"{before}{at.text}", buyer_decides(before + at.text, len(before))
         return "", False
 
+    @staticmethod
+    def _nearer(cited: List[Line], said: str, lines: Dict[int, Line]) -> List[Line]:
+        """Models can miscount and name a line close to the one they read. The numbers of the rule show which one it was."""
+        def text_at(number: int) -> str:
+            return " ".join(lines[n].text for n in (number, number + 1) if n in lines and lines[n].page == cited[0].page)
+
+        numbers, words = numbers_in(said), {w for w in words_of(said) if len(w) > 3}
+        if not numbers or numbers <= numbers_in(" ".join(lines[n].text for l in cited for n in range(l.number - 1, l.number + 2) if n in lines)):
+            return cited
+        close = [n for n in range(cited[0].number - 8, cited[-1].number + 9)
+                 if n in lines and lines[n].file == cited[0].file and numbers <= numbers_in(text_at(n))]
+        best = max(close, key=lambda n: len(words & set(words_of(lines[n].text))), default=None)
+        if best is None or len(words & set(words_of(text_at(best)))) < 2:
+            return cited
+        return [lines[n] for n in (best, best + 1) if n in lines and (n == best or not numbers <= numbers_in(lines[best].text))]
+
     def _make_rule(self, raw: Dict[str, Any], lines: Dict[int, Line]) -> Optional[Dict[str, Any]]:
         cited = self._cited(raw, lines)
         name, asks = text_of(raw.get("name"), 90), text_of(raw.get("asks"))
         name = name[:1].upper() + name[1:]
         if not cited or not name or text_of(raw.get("due")).lower() == "later":
             return None  # no line of the tender behind it, or nothing that a bid can show
+        cited = self._nearer(cited, f"{name} {asks}", lines)
         rejects = self._cited({"lines": raw.get("reject_line")}, lines)
         wording, may = next((found for l in rejects if (found := self._rejection(l, lines))[0]), ("", False))
         says_so = bool(wording) and not may
@@ -565,6 +633,10 @@ class TenderAI(AuditEngine):
         quote = " ".join(l.text for l in cited)
         near = " ".join(lines[n].text for l in cited for n in range(l.number - 1, l.number + 2) if n in lines)
         find = raw.get("find") if isinstance(raw.get("find"), list) else []
+        if compare == "lte" and limit is not None and kind == SPECIFICATION and re.search(REACH.format(f"{limit:g}"), f"{asks} {quote}", re.I):
+            compare = "gte"
+        if not compare or limit is None:
+            compare, limit = limit_in(asks)
         return {
             "name": name, "type": kind if kind in RULE_TYPES else ELIGIBILITY, "asks": asks or text_of(quote, 200) or name,
             "must": raw.get("must") is not False, "reject": says_so,
@@ -572,7 +644,7 @@ class TenderAI(AuditEngine):
             "only_if": text_of(raw.get("only_if")), "op": compare if limit is not None else None,
             "number": limit if compare else None, "unit": text_of(raw.get("unit"), 30),
             "group": text_of(raw.get("group"), 60), "find": [text_of(f, 40) for f in find[:6]], "quote": quote[:600],
-            "file": cited[0].file, "page": cited[0].page, "line": cited[0].number,
+            "file": cited[0].file, "page": cited[0].page, "line": cited[0].number, "lines": [l.number for l in cited],
             # A number that is not in the tender's lines, or a rejection that the named line does not speak of.
             "unsure": not numbers_in(asks) <= numbers_in(near) or bool(rejects and not says_so),
         }
@@ -797,6 +869,9 @@ class TenderAI(AuditEngine):
             found.result, found.why = UNSURE, f"The number is not on the page that the AI named. The AI said: {why}"
             return found
         number, limit = number_of(raw.get("number")), rule.get("number")
+        stated, unit = numbers_in(value), plain(rule.get("unit") or "")
+        if number is None and len(stated) == 1 and unit and unit in plain(value):
+            number = float(next(iter(stated)))
         if rule.get("op") in ("gte", "lte") and number is not None and limit is not None:
             enough = number >= limit if rule["op"] == "gte" else number <= limit
             found.below_limit = not enough and said == FAILS
@@ -850,6 +925,8 @@ class TenderAI(AuditEngine):
                 "Check these in the papers: " + ", ".join(unanswered[:60])))
         if result.violations:
             result.disqualified, result.status = True, STATUS_DISQUALIFIED
+        elif result.review_flags:
+            result.status = STATUS_REVIEW
 
     def _score(self, r: VendorResult) -> None:
         """The share of the tender's rules that are met. Every rule counts the same, because the weights are the buyer's to set."""
@@ -868,7 +945,7 @@ class TenderAI(AuditEngine):
         counts = [("documents", sum(d["status"] == "Compliant" for d in docs), len(docs)),
                   ("eligibility rules", sum(p.passed for p in r.pqc), len(r.pqc)),
                   ("specifications", sum(s.status == "match" for s in r.mandatory_specs), len(r.mandatory_specs))]
-        return "Responsive:\n" + "\n".join(f"• {met}/{total} {label}" for label, met, total in counts if total)
+        return f"{r.status}:\n" + "\n".join(f"• {met}/{total} {label}" for label, met, total in counts if total)
 
 
 def bid_from_rules(rules: List[Dict[str, Any]], tender_id: str, notes: List[Dict[str, str]], text: str,

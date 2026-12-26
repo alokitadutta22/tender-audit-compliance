@@ -450,6 +450,7 @@ def test_the_tenders_sentences_are_recognised_in_a_scan():
     tender = tender_ai.TenderText("The bidder shall submit a specific authorisation form\nissued by the maker for the 6 offered goods.")
     assert "Tho bidder shall submit a specific authorisation form issued by the maker" in tender
     assert "The bidder shall submit a specific authorisation form issued by 9 makers" not in tender
+    assert "Ports: 48 x 1G/10G plus 4 x 40G uplink ports" not in tender_ai.TenderText("Minimum 48 x 1G/10G ports plus 4 x 40G uplink ports.")
     assert "We supply goods made by Acme and have attached their signed letter to this offer" not in tender
 
 
@@ -465,3 +466,50 @@ def test_a_rule_without_an_answer_never_disqualifies():
 def test_a_title_is_found_when_it_is_written_apart():
     page, _ = page_and_lines("ANNEXURE-V", "DECLARATION OF BLACK LISTING")
     assert tender_ai.headed(page, "Blacklisting declaration") and not tender_ai.headed(page, "Insolvency declaration")
+
+
+def test_a_numbered_clause_that_the_ai_passed_over_is_added():
+    page, lines = page_and_lines("5.1 Architecture: a layer-3 switch.", "5.2 Throughput: 800 Gbps", "5.3 Warranty: 36 months",
+                                 "5.4 Power: dual supply units", "with hot swap", "9.1 Payment follows in 30 days")
+    engine = tender_ai.TenderAI(FakeClient({}))
+    read = [engine._make_rule({"lines": [n], "name": lines[n].text[4:14], "asks": "", "type": "specification"}, lines) for n in (2, 3)]
+    added = engine._missed_clauses(read, [page], lines)[2:]
+    assert [(r["name"], r["unsure"], r["type"]) for r in added] == [("Architecture", True, "Specification"), ("Power", True, "Specification")]
+    assert added[1]["asks"].endswith("with hot swap")
+
+
+def test_a_value_that_the_goods_must_reach_is_a_minimum():
+    engine = tender_ai.TenderAI(FakeClient({}))
+    _, lines = page_and_lines("The equipment must reliably operate up to 60 degC.", "Weight of up to 60 kg")
+    rules = [engine._make_rule({"lines": [n], "name": "Limit", "asks": lines[n].text, "type": "specification",
+                                "compare": "at most", "number": 60}, lines) for n in (1, 2)]
+    assert [r["op"] for r in rules] == ["gte", "lte"]
+
+
+def test_a_vendor_with_open_points_is_not_called_responsive():
+    assert audit(OFFER, {k: v for k, v in GOOD.items() if k != "Meals a day"}).status == "Needs Review"
+    assert audit(OFFER, GOOD).status == "Responsive"
+
+
+@pytest.mark.parametrize("text, limit", [
+    ("must reliably operate up to 60 degC", ("gte", 60)), ("minimum aggregate throughput of 1,800 Gbps", ("gte", 1800)),
+    ("turnover of not less than INR 5 Crore", ("gte", 5)), ("delivery within 90 days", ("lte", 90)),
+    ("minimum 48 ports plus 4 uplink ports", (None, None)), ("ISO 9001 certificate", (None, None))])
+def test_limits_are_read_from_the_words_when_the_ai_names_none(text, limit):
+    assert tender_ai.limit_in(text) == limit
+
+
+def test_an_answer_below_the_limit_is_not_accepted_when_the_ai_calls_it_met():
+    result = audit(OFFER, {**GOOD, "Meals a day": {"result": "meets", "value": "65 meals a day", "at": "650 meals"}},
+                   edit=lambda rules: rules[1].update(number=400))
+    assert [f.title for f in result.review_flags] == ["Meals a day"]
+
+
+def test_a_line_that_the_ai_miscounted_is_found_by_its_numbers():
+    _, lines = page_and_lines("5.1 Architecture: a layer-3 switch.", "5.2 Operating Temperature: reliable use in up to", "60 degC heat.",
+                              "5.3 Throughput: at least 800 Gbps", "5.4 Warranty: 36 months", "Payment within 30 days")
+    engine = tender_ai.TenderAI(FakeClient({}))
+    rule = engine._make_rule({"lines": [1], "name": "Throughput", "asks": "throughput of at least 800 Gbps", "type": "specification"}, lines)
+    assert (rule["line"], rule["unsure"]) == (4, False)
+    made_up = engine._make_rule({"lines": [1], "name": "Throughput", "asks": "throughput of at least 900 Gbps", "type": "specification"}, lines)
+    assert (made_up["line"], made_up["unsure"]) == (1, True)

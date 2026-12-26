@@ -23,6 +23,7 @@ import streamlit.components.v1 as components
 from audit_engine import (
     STATUS_RESPONSIVE,
     STATUS_DISQUALIFIED,
+    STATUS_REVIEW,
     MAF_VALID,
     MAF_INVALID,
     READ_PASS,
@@ -722,6 +723,8 @@ def status_pill(status: str) -> str:
     bad_svg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>'
     if status == STATUS_RESPONSIVE:
         return f'<span class="badge-glow bg-ok">{ok_svg} Responsive</span>'
+    if status == STATUS_REVIEW:
+        return '<span class="badge-glow bg-warn">Needs Review</span>'
     return f'<span class="badge-glow bg-bad">{bad_svg} Disqualified</span>'
 
 

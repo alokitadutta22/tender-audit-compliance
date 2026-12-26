@@ -48,6 +48,7 @@ from audit_engine import (
     MASTER_BID_TEXT,
     STATUS_RESPONSIVE,
     STATUS_DISQUALIFIED,
+    STATUS_REVIEW,
     MAF_VALID,
     MAF_INVALID,
     MAF_MISSING,
@@ -375,7 +376,7 @@ def generate_dynamic_demo_bidders(bid: Dict[str, Any]) -> Dict[str, Dict[str, st
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return f"- {s['label']}: Provided. {'' if isinstance(value, bool) or value is None else value}\n"
         number = f"{value * factor:g}"
-        return f"- {s['label']}: {number} x 1G/10G ports\n" if unit == "ports" else f"- {s['label']}: {number} {unit}\n"
+        return f"- {s['label']}: {number} x 1G/10G ports plus 4 x 40G uplink ports\n" if unit == "ports" else f"- {s['label']}: {number} {unit}\n"
 
     def maf(vendor: str) -> str:
         return (
@@ -583,8 +584,8 @@ def show_live(log: run_log.RunLog, placeholder: Any, title: str, percent: Callab
     def update(text: str) -> None:
         newest.append(text)
         terminal = re.sub(r"(?m)^\s+", "", render_audit_terminal(1, title, percent()))  # indented HTML would show as code
-        lines = html.escape("\n".join(newest[-6:]))
-        placeholder.markdown(f'{terminal}<pre style="font-size: 12px; white-space: pre-wrap;">{lines}</pre>', unsafe_allow_html=True)
+        lines = "<br>".join(html.escape(line) for line in newest[-6:])
+        placeholder.markdown(f'{terminal}<div style="font-size: 12px; font-family: monospace;">{lines}</div>', unsafe_allow_html=True)
 
     log.on_event = update
     update("Starting")
@@ -2726,15 +2727,17 @@ def render_kpis(results: List[VendorResult]) -> None:
     total = len(results)
     responsive = [r for r in results if not r.disqualified]
     dq = total - len(responsive)
+    review = sum(r.status == STATUS_REVIEW for r in responsive)
+    review_kpi = f'<div class="kpi amber"><div class="v">{review}</div><div class="l">Needs Review</div></div>\n' if review else ""
     top = max((r.score for r in results), default=0.0)
     avg = round(sum(r.score for r in responsive) / len(responsive), 1) if responsive else 0.0
     st.markdown(f"""
 <div class="kpis">
 <div class="kpi blue"><div class="v">{total}</div><div class="l">Vendors Audited</div></div>
-<div class="kpi green"><div class="v">{len(responsive)}</div><div class="l">Responsive</div></div>
-<div class="kpi red"><div class="v">{dq}</div><div class="l">Disqualified</div></div>
+<div class="kpi green"><div class="v">{len(responsive) - review}</div><div class="l">Responsive</div></div>
+{review_kpi}<div class="kpi red"><div class="v">{dq}</div><div class="l">Disqualified</div></div>
 <div class="kpi white"><div class="v">{top:g}%</div><div class="l">Top Score</div></div>
-<div class="kpi amber"><div class="v">{avg:g}%</div><div class="l">Avg (Responsive)</div></div>
+<div class="kpi amber"><div class="v">{avg:g}%</div><div class="l">Avg (Not Disqualified)</div></div>
 </div>
     """, unsafe_allow_html=True)
 
@@ -2854,9 +2857,14 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
         # Technical Specs
         failed_specs = [s.param for s in r.mandatory_specs if s.status == "fail"]
         if failed_specs:
-            tech_specs_text = "Rejected"
+            tech_specs_text = "Not met"
             tech_specs_details = f"<br><span style='font-size:10px; color:#F87171;'>Fails: {', '.join(failed_specs)}</span>"
             tech_specs_cls = "cell-bad font-bold"
+        elif r.status == STATUS_REVIEW and any(s.status == "lacking" for s in r.mandatory_specs):
+            unknown = sum(s.status == "lacking" for s in r.mandatory_specs)
+            tech_specs_text = f"{unknown} of {len(r.mandatory_specs)} to check"
+            tech_specs_details = ""
+            tech_specs_cls = "cell-na font-bold"
         else:
             tech_specs_text = "Compliant"
             tech_specs_details = ""
@@ -2870,8 +2878,8 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
             rejection_reasons = [v.title for v in r.violations]
             tq_details = f"<div style='font-size:11px; margin-top:6px; color:#F87171; line-height:1.4; text-align: left;'>• " + "<br>• ".join([html.escape(r) for r in rejection_reasons]) + "</div>"
         else:
-            tq_rec = "Responsive"
-            tq_cls = "tq-ok"
+            tq_rec = r.status
+            tq_cls = "tq-review" if r.status == STATUS_REVIEW else "tq-ok"
             tq_details = ""
         if r.review_flags:
             tq_details += f"<div style='font-size:11px; margin-top:6px; color:#F59E0B; text-align: left;'>Points to review: {len(r.review_flags)}</div>"
@@ -2957,6 +2965,11 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
         color: #34D399 !important;
         border: 1px solid rgba(16, 185, 129, 0.4) !important;
         box-shadow: 0 0 12px rgba(16, 185, 129, 0.15) !important;
+    }}
+    .tq-review {{
+        background: rgba(245, 158, 11, 0.12);
+        border: 1px solid rgba(245, 158, 11, 0.4);
+        color: #F59E0B;
     }}
     .tq-bad {{
         background: rgba(239, 68, 68, 0.15) !important;
@@ -3226,7 +3239,9 @@ def render_drawers(results: List[VendorResult]) -> None:
     
     html_blocks = []
     for r in ordered:
-        if not r.disqualified:
+        if r.status == STATUS_REVIEW:
+            icon_svg = '<span style="color: #F59E0B; margin-right:14px; font-weight:800;">?</span>'
+        elif not r.disqualified:
             icon_svg = '<svg style="filter: drop-shadow(0 0 6px rgba(52,211,153,0.8)); color: #34D399; margin-right:12px; vertical-align: -3px;" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>'
         else:
             icon_svg = '<svg style="filter: drop-shadow(0 0 6px rgba(248,113,113,0.8)); color: #F87171; margin-right:12px; vertical-align: -3px;" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>'
@@ -3498,7 +3513,7 @@ def render_ai_rules_page() -> None:
     if not rules:
         st.warning("The AI found no requirements in this document. Check that it is the tender, and that its text could be read (see the run log).")
     if doubtful:
-        st.warning("Check these first. They contain a number that is not on the lines the AI pointed to: " + "; ".join(doubtful[:15]))
+        st.warning("Check these first. The AI may have misread them, the tender leaves the decision to the buyer, or they may not apply to a bid: " + "; ".join(doubtful[:15]))
     if bid.get("pages_without_rules"):
         st.info("The AI found no requirement on these pages of the tender, so look at them once yourself: "
                 + ", ".join(map(str, bid["pages_without_rules"])))
