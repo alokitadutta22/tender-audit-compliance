@@ -1033,8 +1033,8 @@ SPEC_LIBRARY = [
     {
         "key": "dib_resolution",
         "label": "DIB Resolution",
-        "bid_kw": ["native resolution", "3840\s*x\s*2160", "4k"],
-        "vendor_kw": ["resolution", "3840\s*x\s*2160", "4k"],
+        "bid_kw": ["native resolution", r"3840\s*x\s*2160", "4k"],
+        "vendor_kw": ["resolution", r"3840\s*x\s*2160", "4k"],
         "op": "bool",
         "bid_value": "3840 x 2160 (4K)",
         "unit": "",

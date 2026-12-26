@@ -6,7 +6,7 @@ We have successfully completed all the proposed enhancements to the RAG pipeline
 
 ### 1. Vector Embedding Caching (`CachedEmbeddings`)
 *   **File:** [rag_engine.py](file:///c:/Users/aloki/Desktop/Argus-Bid-AI-Tender-Audit-Compliance/rag_engine.py)
-*   **Implementation:** Created a custom `CachedEmbeddings` class that implements LangChain's `Embeddings` interface. It hashes each chunk of text (salted with the embedding model's name) and persists vectors to `.embeddings_cache.pkl`.
+*   **Implementation:** Created a custom `CachedEmbeddings` class that implements LangChain's `Embeddings` interface. It hashes each chunk of text (salted with the embedding model's name) and persists vectors to the `embedding_cache` table in PostgreSQL (originally a `.embeddings_cache.pkl` file).
 *   **Result:** Vector DB ingestion is now instantaneous on duplicate or modified runs. Saves significant API cost and time.
 
 ### 2. LLM Routing & Failover (`RoutingChatModel`)
