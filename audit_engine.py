@@ -386,8 +386,23 @@ def ocr_page(page, stats: Dict[str, Any]) -> str:
 SHORT_PAGE = 200  # characters; less than this can be only a stamp or a page number on top of a scan
 
 
+def is_garbled(text: str) -> bool:
+    """True if a page gives the numbers of its letters in the font, such as "(cid:12)" or "/12/7/8", and not the letters."""
+    codes = re.findall(r"\(cid:\d+\)", text)
+    others = re.sub(r"\(cid:\d+\)|\s", "", text)
+    if len(codes) > 50 and len(codes) > 0.3 * (len(codes) + len(others)):
+        return True
+    return (others.count("/") > max(50, 0.2 * len(others))
+            and sum(c.isalpha() for c in others) < 0.2 * len(others))
+
+
+DOUBLED = re.compile(r"(?:(\w)\1){4}")  # bold print that is made by printing each letter twice, "OOrrddeerr"
+
+
 def add_ocr(page, text: str, stats: Dict[str, Any]) -> str:
-    """Adds the text of a scan to a page whose own text is missing, or is only a stamp on top of the scan."""
+    """Adds the text of a scan to a page whose own text is missing, unusable, or only a stamp on top of the scan."""
+    if is_garbled(text):
+        return ocr_page(page, stats)
     length = len(text.strip())
     if length < 10:
         return ocr_page(page, stats)
@@ -648,7 +663,7 @@ def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_ta
         try:
             reader = PdfReader(io.BytesIO(data))
             texts = [p.extract_text() or "" for p in reader.pages]
-            short = [i for i, t in enumerate(texts) if len(t.strip()) < SHORT_PAGE]
+            short = [i for i, t in enumerate(texts) if len(t.strip()) < SHORT_PAGE or is_garbled(t)]
             if short and enable_ocr and HAS_PDFPLUMBER:
                 try:
                     with pdfplumber.open(io.BytesIO(data)) as pdf:
@@ -674,6 +689,10 @@ def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_ta
                 pages = []
                 for i, page in enumerate(pdf.pages, start=1):
                     ptext = page.extract_text() or ""
+                    if DOUBLED.search(ptext):
+                        page = page.dedupe_chars()
+                        ptext = page.extract_text() or ""
+                    garbled = is_garbled(ptext)
                     if extract_tables and tender_parsing.is_spec_table_page(ptext):
                         # Keep the gaps between columns, so that parameter and value can be told apart.
                         ptext = "\n".join(l.rstrip() for l in page.extract_text(layout=True).split("\n") if l.strip())
@@ -682,7 +701,7 @@ def extract_text_from_pdf_bytes(data: bytes, enable_ocr: bool = True, extract_ta
                         ptext = add_ocr(page, ptext, stats)
 
                     md_tables = []
-                    if extract_tables and (page.lines or page.rects):
+                    if extract_tables and not garbled and (page.lines or page.rects):
                         tables = page.extract_tables()
                         if tables:
                             write_engine_log(f"[Table Extractor] Found {len(tables)} table(s) on Page {i}")
@@ -835,6 +854,7 @@ class Violation:
     title: str
     requirement: str
     finding: str
+    routine: bool = False  # for a point to review: a check that every vendor needs, which says nothing against this one
 
 
 @dataclass
@@ -2317,7 +2337,8 @@ class AuditEngine:
 
         if r.maf and r.maf.status == MAF_VALID and r.maf.review_note:
             r.review_flags.append(Violation(
-                "Confirm the GeM bid number", f'The authorisation must be for Tender No. "{tender_id}".', r.maf.review_note))
+                "Confirm the GeM bid number", f'The authorisation must be for Tender No. "{tender_id}".', r.maf.review_note,
+                routine=True))
         self._flag_unread_answers(r, bid)
 
         # Other mandatory documents
@@ -2345,7 +2366,8 @@ class AuditEngine:
                     "Confirm the past orders" if p.passed else "Past orders look too small",
                     f"Orders in the last five years for similar items: {p.required}.",
                     f"{p.provided}. " + ("Check their dates and that the items are similar."
-                                         if p.passed else f"Check for orders that were not read. {relaxation}")))
+                                         if p.passed else f"Check for orders that were not read. {relaxation}"),
+                    routine=p.passed))
             elif not p.passed:
                 r.violations.append(Violation(
                     f"Pre-Qualification Failure — {p.label}",
@@ -2476,12 +2498,16 @@ class AuditEngine:
 
     def _summarize(self, r: VendorResult) -> str:
         """The last step of an audit, when all points to review are known."""
-        if r.review_flags and not r.disqualified:
+        open_points = [v for v in r.review_flags if not v.routine]
+        if open_points and not r.disqualified:
             r.status = STATUS_REVIEW
         summary = self._summarize_verdict(r)
-        if r.review_flags:
-            count = len(r.review_flags)
+        if open_points:
+            count = len(open_points)
             summary += f"\n• {count} point{'s' if count > 1 else ''} to review"
+        if len(r.review_flags) > len(open_points):
+            count = len(r.review_flags) - len(open_points)
+            summary += f"\n• {count} routine check{'s' if count > 1 else ''} to confirm"
         return summary
 
     def _summarize_verdict(self, r: VendorResult) -> str:

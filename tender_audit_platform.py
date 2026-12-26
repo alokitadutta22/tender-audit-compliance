@@ -194,7 +194,8 @@ def serialize_results(results: Optional[List[Any]]) -> Optional[List[Dict[str, A
             "disqualified": r.disqualified,
             "violations": violations_list,
             "review_flags": [
-                {"title": v.title, "requirement": v.requirement, "finding": v.finding} for v in r.review_flags
+                {"title": v.title, "requirement": v.requirement, "finding": v.finding, "routine": v.routine}
+                for v in r.review_flags
             ],
             "score": r.score,
             "mandatory_score": r.mandatory_score,
@@ -2881,8 +2882,16 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
             tq_rec = r.status
             tq_cls = "tq-review" if r.status == STATUS_REVIEW else "tq-ok"
             tq_details = ""
-        if r.review_flags:
-            tq_details += f"<div style='font-size:11px; margin-top:6px; color:#F59E0B; text-align: left;'>Points to review: {len(r.review_flags)}</div>"
+        open_points = [v for v in r.review_flags if not v.routine]
+        if open_points:
+            lines = [html.escape(v.title) for v in open_points[:4]]
+            if len(open_points) > 4:
+                lines.append(f"and {len(open_points) - 4} more")
+            tq_details += ("<div style='font-size:11px; margin-top:6px; color:#F59E0B; line-height:1.4; text-align: left;'>"
+                           f"To review: {len(open_points)}<br>• " + "<br>• ".join(lines) + "</div>")
+        if len(r.review_flags) > len(open_points):
+            tq_details += ("<div style='font-size:11px; margin-top:6px; color:var(--muted); text-align: left;'>"
+                           f"Routine checks: {len(r.review_flags) - len(open_points)}</div>")
             
         row_cells.append(f"""
           <td style="text-align: left;">
@@ -3227,7 +3236,7 @@ def render_review_flags(r: VendorResult) -> str:
     for v in r.review_flags:
         out += f"""
         <div class="viol" style="background: rgba(245,158,11,0.08); border-color: rgba(245,158,11,0.35);">
-          <div class="vt" style="color: #F59E0B;">{html.escape(str(v.title))}</div>
+          <div class="vt" style="color: #F59E0B;">{html.escape(str(v.title))}{" (routine check)" if v.routine else ""}</div>
           <div class="row"><span class="k">Rule:</span> {html.escape(str(v.requirement))}</div>
           <div class="row"><span class="k">Finding:</span> {html.escape(str(v.finding))}</div>
         </div>"""

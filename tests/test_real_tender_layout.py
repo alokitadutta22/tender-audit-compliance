@@ -7,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import audit_engine as engine
 import tender_parsing
 from audit_engine import AuditEngine
 
@@ -132,3 +133,33 @@ def test_flag_says_when_the_tender_allows_no_relaxation():
     assert tender_parsing.rules_out_relaxation("MSE Relaxation for Years of Experience and Turnover No")
     flag = next(f for f in audit().review_flags if f.title == "Past orders look too small")
     assert "Check whether the tender relaxes this" in flag.finding
+
+
+def test_garbled_text_is_told_from_real_text():
+    assert engine.is_garbled("(cid:12)(cid:7)(cid:3) " * 40 + "Page 3")
+    assert engine.is_garbled("/12/7/8/9 /10/11/6/3 " * 30)
+    assert not engine.is_garbled("बोली सं(cid:12)या | Bid/RA/PBP No. GEM/2025/B/1234567, dated 12/04/2025, 3/3/2025 " * 20)
+    assert not engine.is_garbled("")
+
+
+def test_answer_is_read_when_the_row_number_is_on_the_second_line():
+    rows = [{"table": "WALL", "label": label, "value": value} for label, value in
+            [("(mm, L x H Per screen)", "2,880 (±20) x 1620 (±20)"), ("Pixel Pitch", "1.5 mm"),
+             ("Diode Type", "SMD /COB"), ("Bit Depth", "16 bit")]]
+    text = ("3 Pixel Pitch 1.5 mm Yes\n6 Diode Type SMD /COB Yes\nDimensions (mm, L x H Per\n"
+            "7 screen) 2,880 (±20) x 1620 (±20) Yes\n8 Bit Depth 16 bit Yes\n")
+    assert tender_parsing.SpecTableReader(rows, text).answer(rows[0]).status == "match"
+
+
+def test_checks_that_every_vendor_needs_do_not_change_the_status():
+    def status_with(*flags):
+        result = engine.VendorResult(name="A", status=engine.STATUS_RESPONSIVE)
+        result.review_flags = list(flags)
+        summary = engine.AuditEngine()._summarize(result)
+        return result.status, summary
+
+    routine = engine.Violation("Confirm the past orders", "", "", routine=True)
+    status, summary = status_with(routine)
+    assert status == engine.STATUS_RESPONSIVE and "1 routine check to confirm" in summary
+    status, summary = status_with(routine, engine.Violation("3 of 30 answers not found", "", ""))
+    assert status == engine.STATUS_REVIEW and "1 point to review" in summary

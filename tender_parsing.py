@@ -93,10 +93,10 @@ def _short_title(title: str) -> str:
     return m.group(0).lower() if m else title[:30]
 
 
-def _row_pattern(*parts: str) -> str:
+def _row_pattern(*parts: str, between: str = r"[\W_]*") -> str:
     """Matches a row whatever the spacing and punctuation, and forgives the end of long words."""
     tokens = re.findall(r"[^\W_]+", " ".join(parts))
-    return r"[\W_]*".join(re.escape(t[:9]) + r"\w*" if len(t) > 9 and t.isalpha() else re.escape(t) for t in tokens)
+    return between.join(re.escape(t[:9]) + r"\w*" if len(t) > 9 and t.isalpha() else re.escape(t) for t in tokens)
 
 
 def find_row(text: str, row: Dict[str, Any]) -> Optional[int]:
@@ -173,6 +173,9 @@ class SpecTableReader:
         if not matches:     # a value of several lines can have its first line above the row in the tender
             loose = _row_pattern(row["label"]) + r"\b.{1,70}?" + _row_pattern(row["value"])
             matches = [m for m in self._find(loose) if self._in_table(row["table"], pattern, m.start())]
+        if not matches:     # a parameter of two lines can have the row's number at the start of the second line
+            wrapped = _row_pattern(row["label"], row["value"], between=r"[\W_]*(?:\n[ \t]*\d{1,2}[ \t]+)?")
+            matches = [m for m in self._find(wrapped) if self._in_table(row["table"], pattern, m.start())]
         for m in matches:
             found = RowAnswer(*self._read_answer(row, m.end()), m.start())
             if found.status == "match":
