@@ -3,8 +3,8 @@
  Argus Bid AI — Local Llama RAG Auditing & Compliance Module
  Built for PSU procurement workflows (IOCL-style NIT / BID evaluation)
 ================================================================================
- This module contains the local RAG audit engine, which uses LangChain, Chroma,
- and Ollama to perform semantic vector chunk matches and LLM-based verification.
+ This module contains the local RAG audit engine, which uses LangChain,
+ PostgreSQL (pgvector) and Ollama to perform semantic vector chunk matches and LLM-based verification.
 ================================================================================
 """
 
@@ -13,8 +13,10 @@ from __future__ import annotations
 import re
 import json
 import logging
-import uuid
 from typing import Any, Dict, List, Optional, Tuple
+
+import tender_parsing
+from ai_models import GEMINI_MODELS, GROQ_MODELS
 
 # Import core audit engine classes & constants
 from audit_engine import (
@@ -36,16 +38,16 @@ from audit_engine import (
     write_engine_log,
 )
 
-# LangChain and vector store imports
+import database
+from database import PgVectorStore
+
+# LangChain imports
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_chroma import Chroma
 from langchain_ollama import OllamaEmbeddings, ChatOllama
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import SystemMessage
 from langchain_core.output_parsers import JsonOutputParser
-from langchain_classic.retrievers import ParentDocumentRetriever
-from langchain_core.stores import InMemoryStore
 try:
     from langchain_huggingface import HuggingFaceEmbeddings
 except ImportError:
@@ -56,70 +58,58 @@ logger.setLevel(logging.INFO)
 
 import urllib.request
 import hashlib
-import pickle
 import os
 from langchain_core.language_models.chat_models import SimpleChatModel
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import BaseMessage
 
+SPECS_PER_CALL = 15
+
+SPEC_TABLE_RULE = """
+        The context is the tender's own specification table, sent back by the vendor. The parameter names and required
+        values are printed by the buyer and are NOT the vendor's answer. The vendor's answer is only what was added beside a
+        row, such as YES, NO, a tick or its own value. Never repeat the required value as the answer. Use "match" or "fail" only when you can see that answer for that row, and
+        quote it in "provided". If the answer is blank or unreadable, or you cannot tell which row it belongs to, use
+        "lacking".
+"""
+
+
 class CachedEmbeddings(Embeddings):
-    def __init__(self, inner_embeddings: Embeddings, cache_file: str = ".embeddings_cache.pkl"):
+    """Looks embeddings up in PostgreSQL before asking the model for them."""
+
+    def __init__(self, inner_embeddings: Embeddings):
         self.inner = inner_embeddings
-        self.cache_file = cache_file
-        self.cache = {}
-        if os.path.exists(self.cache_file):
-            try:
-                with open(self.cache_file, "rb") as f:
-                    self.cache = pickle.load(f)
-            except Exception as e:
-                logger.error(f"Failed to load embedding cache: {e}")
-                self.cache = {}
+        self.model_name = getattr(inner_embeddings, "model_name",
+                                  getattr(inner_embeddings, "model", inner_embeddings.__class__.__name__))
 
     def _get_hash(self, text: str) -> str:
-        model_name = getattr(self.inner, "model_name", getattr(self.inner, "model", self.inner.__class__.__name__))
-        key = f"{model_name}:{text}"
+        key = f"{self.model_name}:{text}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
-
-    def _save_cache(self):
-        try:
-            with open(self.cache_file, "wb") as f:
-                pickle.dump(self.cache, f)
-        except Exception as e:
-            logger.error(f"Failed to save embedding cache: {e}")
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         hashes = [self._get_hash(t) for t in texts]
-        results = [None] * len(texts)
-        missing_indices = []
-        missing_texts = []
+        cached = database.get_cached_embeddings(hashes)
+        missing = {h: t for h, t in zip(hashes, texts) if h not in cached}
 
-        for idx, h in enumerate(hashes):
-            if h in self.cache:
-                results[idx] = self.cache[h]
-            else:
-                missing_indices.append(idx)
-                missing_texts.append(texts[idx])
-
-        if missing_texts:
+        if missing:
             try:
-                embedded = self.inner.embed_documents(missing_texts)
-                for idx, emb in zip(missing_indices, embedded):
-                    results[idx] = emb
-                    self.cache[hashes[idx]] = emb
-                self._save_cache()
+                embedded = self.inner.embed_documents(list(missing.values()))
             except Exception as e:
                 logger.error(f"Embedding generation failed: {e}")
                 raise e
+            new = dict(zip(missing, embedded))
+            database.cache_embeddings(new)
+            cached.update(new)
 
-        return results
+        return [cached[h] for h in hashes]
 
     def embed_query(self, text: str) -> List[float]:
         h = self._get_hash(text)
-        if h in self.cache:
-            return self.cache[h]
+        cached = database.get_cached_embeddings([h])
+        if h in cached:
+            return cached[h]
         emb = self.inner.embed_query(text)
-        self.cache[h] = emb
-        self._save_cache()
+        database.cache_embeddings({h: emb})
         return emb
 
 
@@ -156,8 +146,7 @@ class GeminiEmbeddings(Embeddings):
                 url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:batchEmbedContents"
             else:
                 headers["x-goog-api-key"] = self.api_key
-                encoded_key = urllib.parse.quote(self.api_key)
-                url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:batchEmbedContents?key={encoded_key}"
+                url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:batchEmbedContents"
             
             try:
                 req = urllib.request.Request(
@@ -196,8 +185,7 @@ class GeminiEmbeddings(Embeddings):
             url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:embedContent"
         else:
             headers["x-goog-api-key"] = self.api_key
-            encoded_key = urllib.parse.quote(self.api_key)
-            url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:embedContent?key={encoded_key}"
+            url = f"https://generativelanguage.googleapis.com/v1/models/{self.model_name}:embedContent"
             
         body = {
             "model": f"models/{self.model_name}",
@@ -221,7 +209,7 @@ class GeminiEmbeddings(Embeddings):
 
 class GeminiChatModel(SimpleChatModel):
     api_key: str
-    model_name: str = "gemini-1.5-flash"
+    model_name: str = GEMINI_MODELS[0]
 
     @property
     def _llm_type(self) -> str:
@@ -245,16 +233,18 @@ class GeminiChatModel(SimpleChatModel):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
         else:
             headers["x-goog-api-key"] = self.api_key
-            encoded_key = urllib.parse.quote(self.api_key)
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent?key={encoded_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
             
         body = {
             "contents": contents,
             "generationConfig": {
                 "temperature": 0.0,
-                "maxOutputTokens": 4096
+                "maxOutputTokens": 8192  # includes the model's hidden reasoning
             }
         }
+        # Without this, answers are now and then not valid JSON and the check is lost.
+        if any("JSON object" in m.content for m in messages):
+            body["generationConfig"]["responseMimeType"] = "application/json"
         if system_instruction:
             body["systemInstruction"] = {
                 "parts": [{"text": system_instruction}]
@@ -279,9 +269,9 @@ class GeminiChatModel(SimpleChatModel):
                     return text
             except urllib.error.HTTPError as http_err:
                 status_code = http_err.code
-                if status_code == 429 and attempt < max_retries - 1:
+                if status_code in (429, 500, 503) and attempt < max_retries - 1:
                     wait_time = (backoff ** attempt) + random.uniform(0.5, 1.5)
-                    logger.warning(f"Gemini API 429 Rate Limit hit. Attempt {attempt + 1}/{max_retries}. Waiting {wait_time:.1f}s before retrying...")
+                    logger.warning(f"Gemini API busy or rate limited (HTTP {status_code}). Attempt {attempt + 1}/{max_retries}. Waiting {wait_time:.1f}s before retrying...")
                     time.sleep(wait_time)
                     continue
                 else:
@@ -302,7 +292,7 @@ class GeminiChatModel(SimpleChatModel):
 
 class GroqChatModel(SimpleChatModel):
     api_key: str
-    model_name: str = "llama-3.3-70b-versatile"
+    model_name: str = GROQ_MODELS[0]
 
     @property
     def _llm_type(self) -> str:
@@ -331,6 +321,8 @@ class GroqChatModel(SimpleChatModel):
             "temperature": 0.0,
             "max_tokens": 4096
         }
+        if self.model_name.startswith("openai/gpt-oss"):
+            body["reasoning_effort"] = "low"  # reasoning shares max_tokens with the answer
             
         import time
         max_retries = 8
@@ -366,6 +358,10 @@ class GroqChatModel(SimpleChatModel):
                     wait_time = raw_wait
                     logger.warning(f"Groq API 429 Rate Limit hit. Attempt {attempt + 1}/{max_retries}. Waiting {wait_time:.1f}s before retrying...")
                     time.sleep(wait_time)
+                    continue
+                elif status_code == 413 and body["max_tokens"] > 2048:
+                    # The free tier counts the room kept for the answer against its limit per minute.
+                    body["max_tokens"] = 2048
                     continue
                 else:
                     logger.error(f"Groq API HTTP Error {status_code}: {http_err.read().decode('utf-8', errors='ignore')}")
@@ -503,6 +499,9 @@ class LocalRAGAuditEngine(AuditEngine):
                  base_url: str = "http://localhost:11434", mode: str = "local", api_key: str = "",
                  gemini_api_key: str = "", embedding_provider: str = "Local Embeddings (HuggingFace CPU)"):
         super().__init__()
+        # Fail here, before any model is loaded or paid for, if the database is unreachable.
+        with database.connection():
+            pass
         self.mode = mode
         self.api_key = api_key
         self.model_name = model_name
@@ -554,7 +553,7 @@ class LocalRAGAuditEngine(AuditEngine):
                 
                 groq_env_key = os.environ.get("GROQ_API_KEY", "")
                 if groq_env_key:
-                    fallbacks.append(GroqChatModel(api_key=groq_env_key, model_name="llama-3.3-70b-versatile"))
+                    fallbacks.append(GroqChatModel(api_key=groq_env_key, model_name=GROQ_MODELS[0]))
                 fallbacks.append(ChatOllama(model="qwen2.5:7b", temperature=0.0, base_url=base_url))
                 self.has_rag_backend = True
             elif mode == "groq":
@@ -562,7 +561,7 @@ class LocalRAGAuditEngine(AuditEngine):
                 
                 g_key = gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
                 if g_key:
-                    fallbacks.append(GeminiChatModel(api_key=g_key, model_name="gemini-1.5-flash"))
+                    fallbacks.append(GeminiChatModel(api_key=g_key, model_name=GEMINI_MODELS[0]))
                 fallbacks.append(ChatOllama(model="qwen2.5:7b", temperature=0.0, base_url=base_url))
                 self.has_rag_backend = True
             else:
@@ -570,10 +569,10 @@ class LocalRAGAuditEngine(AuditEngine):
                 
                 g_key = gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
                 if g_key:
-                    fallbacks.append(GeminiChatModel(api_key=g_key, model_name="gemini-1.5-flash"))
+                    fallbacks.append(GeminiChatModel(api_key=g_key, model_name=GEMINI_MODELS[0]))
                 groq_env_key = os.environ.get("GROQ_API_KEY", "")
                 if groq_env_key:
-                    fallbacks.append(GroqChatModel(api_key=groq_env_key, model_name="llama-3.3-70b-versatile"))
+                    fallbacks.append(GroqChatModel(api_key=groq_env_key, model_name=GROQ_MODELS[0]))
                 self.has_rag_backend = True
                 
             self.llm = RoutingChatModel(primary_llm=primary_llm, fallback_llms=fallbacks)
@@ -581,7 +580,7 @@ class LocalRAGAuditEngine(AuditEngine):
             logger.error(f"Failed to initialize RAG LLM components: {e}")
             self.has_rag_backend = False
 
-        # Define splitters for ParentDocumentRetriever (Phase 4)
+        # Small child chunks are searched; the larger parent chunk around a match goes to the LLM (Phase 4)
         self.parent_splitter = RecursiveCharacterTextSplitter(
             chunk_size=1000,
             chunk_overlap=150
@@ -755,7 +754,9 @@ class LocalRAGAuditEngine(AuditEngine):
         
         prompt = ChatPromptTemplate.from_messages([
             SystemMessage(content=system_prompt),
-            ("user", "Relevant Tender Content extracted from full document:\n{tender_content}")
+            ("user", "Relevant Tender Content extracted from full document:\n{tender_content}" + (
+                "\n\nThe specification tables are read separately, so return empty lists for "
+                "'mandatory_specs' and 'preferred_specs'." if tender_parsing.parse_spec_tables(text or "") else ""))
         ])
         
         chain = prompt | self.llm
@@ -764,13 +765,21 @@ class LocalRAGAuditEngine(AuditEngine):
             resp = chain.invoke({"tender_content": tender_content})
             res = parse_json_safely(resp.content)
             
+            # Rows of a specification table and order values are read exactly by the fixed rules.
+            fixed = super().parse_master_bid(text)
+            tender_id = str(res.get("tender_id", "")).strip()
+            if fixed["tender_id"] and not (re.search(r"\d", tender_id) and tender_parsing.quotes_number(text, tender_id)):
+                tender_id = fixed["tender_id"]
+            order_value = [p for p in fixed["pqc"] if p["key"] == "order_value"]
+            table_specs = [s for s in fixed["mandatory_specs"] if s.get("row")]
+
             # Formulate the response
             return {
-                "tender_id": str(res.get("tender_id", "")).strip(),
-                "pqc": res.get("pqc", []),
+                "tender_id": tender_id,
+                "pqc": res.get("pqc", []) + order_value,
                 "mandatory_docs": res.get("mandatory_docs", []),
                 "mandatory_docs_evidence": res.get("mandatory_docs_evidence", {}),
-                "mandatory_specs": res.get("mandatory_specs", []),
+                "mandatory_specs": table_specs or res.get("mandatory_specs", []),
                 "preferred_specs": res.get("preferred_specs", []),
                 "raw": text
             }
@@ -780,8 +789,19 @@ class LocalRAGAuditEngine(AuditEngine):
             # Fall back to base deterministic parser
             return super().parse_master_bid(text)
 
-    def build_vector_store(self, files: Dict[str, str], file_types: Optional[Dict[str, str]] = None) -> Optional[Chroma]:
-        """Creates an in-memory Chroma vector database for a vendor's documents."""
+    def _index_fingerprint(self, files: Dict[str, str], file_types: Optional[Dict[str, str]]) -> str:
+        """Identifies everything that affects the chunks and vectors, so an unchanged index can be reused."""
+        parts = [
+            self.embeddings.model_name,
+            [[s._chunk_size, s._chunk_overlap] for s in (self.parent_splitter, self.child_splitter)],
+            list(files.items()),
+            sorted((file_types or {}).items()),
+        ]
+        return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
+
+    def build_vector_store(self, name: str, files: Dict[str, str],
+                           file_types: Optional[Dict[str, str]] = None) -> Optional[PgVectorStore]:
+        """Indexes a vendor's documents in PostgreSQL, or reuses the saved index if nothing changed."""
         if not self.has_rag_backend:
             return None
         
@@ -790,33 +810,24 @@ class LocalRAGAuditEngine(AuditEngine):
             return None
             
         try:
-            # Create an in-memory Chroma collection
-            vector_store = Chroma(
-                collection_name=f"vendor_{uuid.uuid4().hex}",
-                embedding_function=self.embeddings
-            )
-            store = InMemoryStore()
-            
-            # Setup ParentDocumentRetriever (Phase 4)
-            retriever = ParentDocumentRetriever(
-                vectorstore=vector_store,
-                docstore=store,
-                child_splitter=self.child_splitter,
-                parent_splitter=self.parent_splitter,
-            )
-            
-            retriever.add_documents(page_docs)
-            
-            # Attach the store to the vector_store so we can resolve parent texts during search
-            vector_store.docstore = store
+            fingerprint = self._index_fingerprint(files, file_types)
+            vector_store = PgVectorStore.find(name, fingerprint, self.embeddings)
+            if vector_store:
+                write_engine_log(f"[RAG Engine] [{name}] Documents unchanged. Reusing the saved vector index.")
+            else:
+                parents = self.parent_splitter.split_documents(page_docs)
+                children = [
+                    (i, child)
+                    for i, parent in enumerate(parents)
+                    for child in self.child_splitter.split_documents([parent])
+                ]
+                vector_store = PgVectorStore.create(
+                    name, fingerprint, self.embeddings.model_name, self.embeddings, parents, children
+                )
             
             # Pre-build and cache the BM25 index on all child documents (Phase 3 Optimization)
-            res = vector_store.get()
-            contents = res.get("documents", []) or []
-            metadatas = res.get("metadatas", []) or []
-            all_docs = [Document(page_content=c, metadata=m) for c, m in zip(contents, metadatas)]
+            all_docs = vector_store.get_documents()
             
-            import re
             def tokenize(text):
                 return re.findall(r'\w+', text.lower())
             
@@ -832,8 +843,8 @@ class LocalRAGAuditEngine(AuditEngine):
                 
             return vector_store
         except Exception as e:
-            logger.error(f"Failed to create Chroma vector store and ParentDocumentRetriever: {e}")
-            write_engine_log(f"[ERROR] Failed to create Chroma vector store: {e}")
+            logger.error(f"Failed to create pgvector index: {e}")
+            write_engine_log(f"[ERROR] Failed to create pgvector index: {e}")
             return None
 
     def _expand_query(self, query: str) -> str:
@@ -918,7 +929,7 @@ class LocalRAGAuditEngine(AuditEngine):
             return " ".join(retained) + "\n... [Filler text compressed] ..."
         return text
 
-    def _similarity_search_filtered(self, vector_store: Chroma, query: str, k: int = 3, doc_type: Optional[str] = None,
+    def _similarity_search_filtered(self, vector_store: PgVectorStore, query: str, k: int = 3, doc_type: Optional[str] = None,
                                     use_expansion: bool = False, use_hyde: bool = False) -> List[Document]:
         """Performs a hybrid search combining dense similarity search and sparse BM25 search via Reciprocal Rank Fusion, followed by Cross-Encoder reranking."""
         # Determine defaults based on query contents/doc_type if not explicitly set
@@ -938,17 +949,7 @@ class LocalRAGAuditEngine(AuditEngine):
             
         all_docs = getattr(vector_store, "all_docs", [])
         
-        if doc_type:
-            try:
-                res = vector_store.get(where={"doc_type": doc_type})
-                contents = res.get("documents", []) or []
-                metadatas = res.get("metadatas", []) or []
-                filtered_docs = [Document(page_content=c, metadata=m) for c, m in zip(contents, metadatas)]
-            except Exception as e:
-                logger.error(f"Failed to get filtered docs from Chroma: {e}")
-                filtered_docs = [d for d in all_docs if d.metadata.get("doc_type") == doc_type]
-        else:
-            filtered_docs = all_docs
+        filtered_docs = [d for d in all_docs if d.metadata.get("doc_type") == doc_type] if doc_type else all_docs
 
         if not filtered_docs:
             filtered_docs = all_docs
@@ -957,8 +958,7 @@ class LocalRAGAuditEngine(AuditEngine):
 
         vector_results = []
         try:
-            filter_dict = {"doc_type": doc_type} if doc_type else None
-            vector_results = vector_store.similarity_search(search_query, k=candidate_k, filter=filter_dict)
+            vector_results = vector_store.similarity_search(search_query, k=candidate_k, doc_type=doc_type)
         except Exception as e:
             logger.warning(f"Vector search failed: {e}. Falling back to sparse search only.")
 
@@ -1013,19 +1013,15 @@ class LocalRAGAuditEngine(AuditEngine):
 
         retrieved_docs = self._rerank_documents(query, candidates, k)
 
-        store = getattr(vector_store, "docstore", None)
-        if store:
-            doc_ids = [d.metadata.get("doc_id") for d in retrieved_docs if d.metadata.get("doc_id")]
-            if doc_ids:
-                try:
-                    parent_docs = store.mget(doc_ids)
-                    parent_map = {doc_id: p.page_content for doc_id, p in zip(doc_ids, parent_docs) if p}
-                    for d in retrieved_docs:
-                        d_id = d.metadata.get("doc_id")
-                        if d_id and d_id in parent_map:
-                            d.metadata["parent_content"] = parent_map[d_id]
-                except Exception as e:
-                    logger.error(f"Failed to retrieve parent documents from docstore: {e}")
+        doc_ids = [d.metadata["doc_id"] for d in retrieved_docs]
+        if doc_ids:
+            try:
+                parent_map = vector_store.get_parents(doc_ids)
+                for d in retrieved_docs:
+                    if d.metadata["doc_id"] in parent_map:
+                        d.metadata["parent_content"] = parent_map[d.metadata["doc_id"]]
+            except Exception as e:
+                logger.error(f"Failed to retrieve parent chunks: {e}")
 
         return retrieved_docs
 
@@ -1034,33 +1030,34 @@ class LocalRAGAuditEngine(AuditEngine):
         seen = set()
         context_parts = []
         total_tokens = 0
+        last_page = None
         
         for d in docs:
-            src = d.metadata.get("source", "")
-            pg = d.metadata.get("page", 1)
-            key = (src, pg)
-            if key not in seen:
-                seen.add(key)
+            page = (d.metadata.get("source", ""), d.metadata.get("page", 1))
+            parent_text = d.metadata.get("parent_content", d.page_content)
+            # Several chunks of one page are all kept; only an exact repeat is dropped.
+            if (page, parent_text) in seen:
+                continue
+            seen.add((page, parent_text))
+            
+            if len(parent_text) > 4000:
+                parent_text = self._compress_text_by_sentence(parent_text)
+            header = "" if page == last_page else f"[File: {page[0]}, Page: {page[1]}]\n"
+            last_page = page
+            
+            tokens = len(parent_text) // 4
+            if total_tokens + tokens > max_tokens:
+                remaining_tokens = max_tokens - total_tokens
+                if remaining_tokens > 200:
+                    context_parts.append(f"{header}{parent_text[:remaining_tokens * 4]}\n... [Truncated due to token limit] ...")
+                break
                 
-                parent_text = d.metadata.get("parent_content", d.page_content)
-                if len(parent_text) > 4000:
-                    parent_text = self._compress_text_by_sentence(parent_text)
-                    
-                tokens = len(parent_text) // 4
-                if total_tokens + tokens > max_tokens:
-                    remaining_tokens = max_tokens - total_tokens
-                    if remaining_tokens > 200:
-                        truncated_text = parent_text[:remaining_tokens * 4] + "\n... [Truncated due to token limit] ..."
-                        context_parts.append(f"[File: {src}, Page: {pg}]\n{truncated_text}")
-                        total_tokens += remaining_tokens
-                    break
-                    
-                context_parts.append(f"[File: {src}, Page: {pg}]\n{parent_text}")
-                total_tokens += tokens
+            context_parts.append(f"{header}{parent_text}")
+            total_tokens += tokens
                 
         return "\n\n".join(context_parts)
 
-    def validate_maf_rag(self, vector_store: Chroma, tender_id: str,
+    def validate_maf_rag(self, vector_store: PgVectorStore, tender_id: str,
                          files: Optional[Dict[str, str]] = None,
                          file_types: Optional[Dict[str, str]] = None) -> MAFResult:
         """Audits the Manufacturer's Authorization Form (MAF) requirement using local RAG."""
@@ -1153,7 +1150,7 @@ class LocalRAGAuditEngine(AuditEngine):
                     inventory.append(InventoryItem(fname, dtype, "Readable"))
             return super().validate_maf(inventory, files or {}, tender_id)
 
-    def extract_make_model_rag(self, vector_store: Chroma) -> str:
+    def extract_make_model_rag(self, vector_store: PgVectorStore) -> str:
         """Extracts the proposed make and model of the hardware/equipment semantically using local RAG."""
         query = "proposed hardware equipment desktop PC switch make model manufacturer brand name model number"
         docs = self._similarity_search_filtered(vector_store, query, k=1, doc_type="Technical Datasheet / Bid")
@@ -1188,7 +1185,7 @@ class LocalRAGAuditEngine(AuditEngine):
             logger.error(f"Make and model extraction failed: {e}")
             return "Not Given"
 
-    def extract_commercial_details_rag(self, vector_store: Chroma) -> str:
+    def extract_commercial_details_rag(self, vector_store: PgVectorStore) -> str:
         """Extracts completed GeM contracts and work order details (numbers, values, dates) using local RAG."""
         query = "completed contracts work orders GeM contract number completion certificate invoice value date"
         docs = self._similarity_search_filtered(vector_store, query, k=2, doc_type="Experience / Past Performance Certificate")
@@ -1225,7 +1222,7 @@ class LocalRAGAuditEngine(AuditEngine):
             logger.error(f"Commercial details extraction failed: {e}")
             return "Not Given"
 
-    def evaluate_pqc_rag(self, vector_store: Chroma, pqc_reqs: List[Dict[str, Any]]) -> List[PQCResult]:
+    def evaluate_pqc_rag(self, vector_store: PgVectorStore, pqc_reqs: List[Dict[str, Any]]) -> List[PQCResult]:
         """Audits Pre-Qualification Criteria (PQC) using local RAG (batched in a single LLM call to save CPU time)."""
         if not pqc_reqs:
             return []
@@ -1347,7 +1344,7 @@ class LocalRAGAuditEngine(AuditEngine):
                 results.append(self._evaluate_single_pqc_rag(vector_store, req))
             return results
 
-    def _evaluate_single_pqc_rag(self, vector_store: Chroma, req: Dict[str, Any]) -> PQCResult:
+    def _evaluate_single_pqc_rag(self, vector_store: PgVectorStore, req: Dict[str, Any]) -> PQCResult:
         """Audits a single Pre-Qualification Criteria (PQC) using local RAG (internal fallback helper)."""
         key = req["key"]
         label = req["label"]
@@ -1372,10 +1369,7 @@ class LocalRAGAuditEngine(AuditEngine):
         if doc_type:
             # Try to retrieve all pages of this specific credential document
             try:
-                res = vector_store.get(where={"doc_type": doc_type})
-                contents = res.get("documents", []) or []
-                metadatas = res.get("metadatas", []) or []
-                docs = [Document(page_content=c, metadata=m) for c, m in zip(contents, metadatas)]
+                docs = vector_store.get_documents(doc_type=doc_type)
             except Exception:
                 pass
                 
@@ -1453,8 +1447,7 @@ class LocalRAGAuditEngine(AuditEngine):
             logger.error(f"Single PQC RAG audit failed for {key}: {e}", exc_info=True)
             # Fall back to base regex checker
             try:
-                raw_docs = vector_store.get()
-                doc_text = "\n\n".join(raw_docs["documents"]) if raw_docs.get("documents") else ""
+                doc_text = "\n\n".join(d.page_content for d in vector_store.get_documents())
             except Exception:
                 doc_text = ""
             
@@ -1493,7 +1486,7 @@ class LocalRAGAuditEngine(AuditEngine):
                 bid_page=bid_page
             )
 
-    def extract_spec_rag(self, vector_store: Chroma, spec: Dict[str, Any], mandatory: bool) -> SpecResult:
+    def extract_spec_rag(self, vector_store: PgVectorStore, spec: Dict[str, Any], mandatory: bool) -> SpecResult:
         """Extracts and audits a specific technical parameter using local RAG."""
         label = spec["label"]
         op = spec["op"]
@@ -1576,10 +1569,17 @@ class LocalRAGAuditEngine(AuditEngine):
                 bid_page=bid_page
             )
 
-    def extract_all_specs_rag(self, vector_store: Chroma, specs: List[Dict[str, Any]], mandatory: bool) -> List[SpecResult]:
-        """Extracts and audits a list of technical parameters in a single LLM call to save time."""
+    def extract_all_specs_rag(self, vector_store: PgVectorStore, specs: List[Dict[str, Any]], mandatory: bool,
+                              table_pages: Optional[List[Tuple[str, int, str]]] = None) -> List[SpecResult]:
+        """Audits technical parameters in batches, small enough that the model's answer is not cut off.
+
+        table_pages: the vendor's pages with the tender's specification table, when the tender has one.
+        """
         if not specs:
             return []
+        if len(specs) > SPECS_PER_CALL:
+            return [r for i in range(0, len(specs), SPECS_PER_CALL)
+                    for r in self.extract_all_specs_rag(vector_store, specs[i:i + SPECS_PER_CALL], mandatory, table_pages)]
             
         labels = [s["label"] for s in specs]
         query = "Technical datasheet specifications: " + ", ".join(labels[:5])
@@ -1587,13 +1587,12 @@ class LocalRAGAuditEngine(AuditEngine):
         # Retrieve all pages of Technical Datasheet / Bid if possible to ensure we don't miss specs
         docs = []
         try:
-            res = vector_store.get(where={"doc_type": "Technical Datasheet / Bid"})
-            contents = res.get("documents", []) or []
-            metadatas = res.get("metadatas", []) or []
-            docs = [Document(page_content=c, metadata=m) for c, m in zip(contents, metadatas)]
+            docs = vector_store.get_documents(doc_type="Technical Datasheet / Bid")
         except Exception:
             pass
             
+        if table_pages:
+            docs = [Document(page_content=text, metadata={"source": f, "page": page}) for f, page, text in table_pages]
         if not docs:
             # Fall back to similarity search with a high k to capture all pages
             docs = self._similarity_search_filtered(vector_store, query, k=8, doc_type="Technical Datasheet / Bid")
@@ -1626,9 +1625,9 @@ class LocalRAGAuditEngine(AuditEngine):
         - "status": ("match", "fail", or "lacking")
         - "source_file": (string filename where you found this information)
         - "page": (integer page number where you found this information)
-        
+        {table_rule}
         Important: Output ONLY the raw JSON block. No explanation.
-        """)
+        """).partial(table_rule=SPEC_TABLE_RULE if table_pages else "")
         
         # Format parameters for the prompt
         params_str = ""
@@ -1684,7 +1683,7 @@ class LocalRAGAuditEngine(AuditEngine):
                     
                     results.append(SpecResult(
                         param=label,
-                        required=self._fmt(required, unit) if op != "bool" else "Required",
+                        required=self._fmt(required, unit) if op != "bool" else str(required) if s.get("row") else "Required",
                         provided=provided_val + page_info,
                         status=status,
                         mandatory=mandatory,
@@ -1693,18 +1692,25 @@ class LocalRAGAuditEngine(AuditEngine):
                         bid_file=bid_file,
                         bid_page=bid_page
                     ))
+                elif table_pages:
+                    results.append(SpecResult(label, str(required), "[DATA LACKING]", "lacking", mandatory))
                 else:
                     # Fallback to individual check if missing from batch response
                     results.append(self.extract_spec_rag(vector_store, s, mandatory))
             return results
         except Exception as e:
+            if table_pages:
+                # One call per row of a long table would use up a day's free quota.
+                logger.error(f"Batch spec extraction failed: {e}. Keeping the result of the fixed rules.")
+                return [SpecResult(s["label"], str(s.get("required_value", "")), "[DATA LACKING]", "lacking", mandatory)
+                        for s in specs]
             logger.error(f"Batch spec extraction failed: {e}. Falling back to individual extraction.")
             results = []
             for s in specs:
                 results.append(self.extract_spec_rag(vector_store, s, mandatory))
             return results
 
-    def detect_deviations_rag(self, vector_store: Chroma) -> List[str]:
+    def detect_deviations_rag(self, vector_store: PgVectorStore) -> List[str]:
         """Identifies vendor deviations semantically using local RAG."""
         query = "deviation statement cannot supply instead we will provide not supported alternative exception"
         docs = self._similarity_search_filtered(vector_store, query, k=2, doc_type="Deviation Statement")
@@ -1738,14 +1744,18 @@ class LocalRAGAuditEngine(AuditEngine):
             logger.error(f"Deviations RAG audit failed: {e}")
             return []
 
-    def _validate_document_checklist_rag(self, vector_store: Chroma, mandatory_docs: List[str], inventory: List[InventoryItem], combined_text: str) -> Dict[str, Dict[str, Any]]:
+    def _validate_document_checklist_rag(self, vector_store: PgVectorStore, mandatory_docs: List[str], inventory: List[InventoryItem], combined_text: str) -> Dict[str, Dict[str, Any]]:
         checklist_results = {}
         present_docs = {item.doc_type: item for item in inventory}
         import re
         from audit_engine import resolve_actual_document_page
         
+        # The search below looks at one page per document, so it is only used for what the fixed rules did not find.
+        fixed = self._validate_document_checklist_deterministic(mandatory_docs, inventory, combined_text)
         for doc in mandatory_docs:
-            if doc in present_docs:
+            if fixed[doc]["status"] != "Missing":
+                checklist_results[doc] = fixed[doc]
+            elif doc in present_docs:
                 item = present_docs[doc]
                 filename = item.filename
                 
@@ -1869,16 +1879,16 @@ class LocalRAGAuditEngine(AuditEngine):
             combined_text_parts.append(f"--- FILE {fname} ---\n{text}")
         combined_text = "\n\n".join(combined_text_parts)
 
-        # 2. Build local Chroma vector database in memory
-        write_engine_log(f"[RAG Engine] [{name}] Step 2: Building local vector store in memory...")
-        vector_store = self.build_vector_store(files, file_types=file_types)
+        # 2. Index the vendor's documents in PostgreSQL (pgvector)
+        write_engine_log(f"[RAG Engine] [{name}] Step 2: Preparing the pgvector index...")
+        vector_store = self.build_vector_store(name, files, file_types=file_types)
         if not vector_store:
             if self.mode == "gemini":
-                raise Exception("Failed to build local Chroma vector store for vendor. This usually happens when the Gemini API key is invalid or there is a network issue.")
+                raise Exception("Failed to build the pgvector index for vendor (details in audit_engine.log). This usually happens when the Gemini API key is invalid or there is a network issue.")
             elif self.mode == "groq":
-                raise Exception("Failed to build local Chroma vector store for vendor. If using Gemini Embeddings, check your Gemini API key. If using Local Embeddings, ensure Ollama is running.")
+                raise Exception("Failed to build the pgvector index for vendor (details in audit_engine.log). If using Gemini Embeddings, check your Gemini API key. If using Local Embeddings, ensure Ollama is running.")
             else:
-                raise Exception("Failed to build local Chroma vector store for vendor. This usually happens when Ollama runs out of memory or crashes.")
+                raise Exception("Failed to build the pgvector index for vendor (details in audit_engine.log). This usually happens when Ollama runs out of memory or crashes.")
 
         try:
             # Step 3: MAF Gate (Regex-First, RAG-Fallback)
@@ -1899,6 +1909,7 @@ class LocalRAGAuditEngine(AuditEngine):
             # Step 10: Document checklist validation (run early to detect embedded docs like GeM Registration!)
             write_engine_log(f"[RAG Engine] [{name}] Step 10: Validating mandatory documents checklist...")
             result.document_checklist = self._validate_document_checklist_rag(vector_store, bid.get("mandatory_docs", []), result.inventory, combined_text)
+            self._match_checklist_to_maf(result)
 
             # Calculate has_gem_doc dynamically (checking both inventory and document checklist)
             has_gem_doc = ("GeM Registration" in present_types or result.document_checklist.get("GeM Registration", {}).get("status") == "Compliant")
@@ -1910,7 +1921,8 @@ class LocalRAGAuditEngine(AuditEngine):
             unresolved_pqcs = []
             pqc_results_map = {}
             for req, p_res in zip(bid.get("pqc", []), regex_pqcs):
-                if p_res.passed:
+                # Order values are added up by the fixed rules, so the AI is not asked about them.
+                if p_res.passed or req["key"] == "order_value":
                     pqc_results_map[req["key"]] = p_res
                 else:
                     unresolved_pqcs.append(req)
@@ -1954,9 +1966,30 @@ class LocalRAGAuditEngine(AuditEngine):
             if unresolved_mand_specs:
                 write_engine_log(f"  - Specs: {len(unresolved_mand_specs)} mandatory parameters unresolved by regex. Querying semantic RAG fallback...")
                 try:
-                    rag_specs = self.extract_all_specs_rag(vector_store, unresolved_mand_specs, True)
-                    for r_spec, idx in zip(rag_specs, unresolved_mand_indices):
-                        mand_specs_results[idx] = r_spec
+                    rows = [s["row"] for s in bid.get("mandatory_specs", []) if s.get("row")]
+                    read_by_ai = 0
+                    if rows:
+                        for table, pages in tender_parsing.find_table_pages(files, rows).items():
+                            unread = [(s, i) for s, i in zip(unresolved_mand_specs, unresolved_mand_indices)
+                                      if s["row"]["table"] == table]
+                            if not pages:
+                                continue  # the vendor sent no copy of this table, so there is nothing to read
+                            answers = self.extract_all_specs_rag(vector_store, [s for s, _ in unread], True, pages)
+                            for answer, (spec, idx) in zip(answers, unread):
+                                # Models tend to repeat the buyer's requirement as if it were the vendor's answer.
+                                if answer.status != "lacking" and not tender_parsing.is_only_the_requirement(
+                                        spec["row"], answer.provided, self.bid_text):
+                                    mand_specs_results[idx] = answer
+                                    read_by_ai += 1
+                    else:
+                        rag_specs = self.extract_all_specs_rag(vector_store, unresolved_mand_specs, True)
+                        for r_spec, idx in zip(rag_specs, unresolved_mand_indices):
+                            mand_specs_results[idx] = r_spec
+                    if rows and read_by_ai:
+                        result.review_flags.append(Violation(
+                            f"{read_by_ai} specification answers were read by the AI",
+                            "The fixed rules could not read these answers.",
+                            "They come from scanned or unusual pages, so compare them with the pages before relying on the score."))
                 except Exception as spec_err:
                     logger.error(f"Mandatory specs RAG extraction failed: {spec_err}.")
 
@@ -2062,8 +2095,7 @@ class LocalRAGAuditEngine(AuditEngine):
             result.summary = self._summarize(result)
 
         finally:
-            # Chroma deletes vector collections automatically in-memory,
-            # but we explicitly clear references to prevent leaks.
+            # The index stays in PostgreSQL for the next run; only the in-memory BM25 data is freed.
             del vector_store
 
         return result
@@ -2080,6 +2112,9 @@ class LocalRAGAuditEngine(AuditEngine):
         if not self.has_rag_backend:
             super().evaluate_document_dependencies_and_exemptions(r, bid, combined_text, vector_store)
             return
+
+        # The fixed rules decide the verdict, exactly as in the deterministic mode.
+        super().evaluate_document_dependencies_and_exemptions(r, bid, combined_text)
 
         write_engine_log(f"[RAG Engine] [{r.name}] Dynamically checking document dependencies and exemptions via RAG...")
         
@@ -2185,13 +2220,8 @@ class LocalRAGAuditEngine(AuditEngine):
                 reason = ex.get("reason", "")
                 
                 if doc == "Manufacturer's Authorization Form (MAF)" and status == "Exempted":
-                    write_engine_log(f"  - Dynamic Exemption: Waiving MAF requirement for {r.name}. Reason: {reason}")
-                    if r.maf:
-                        r.maf.status = MAF_VALID
-                        r.maf.evidence = f"Exempted via RAG audit: {reason}"
-                    # Remove from missing documents list if present
-                    if "Manufacturer's Authorization Form (MAF)" in r.missing_documents:
-                        r.missing_documents.remove("Manufacturer's Authorization Form (MAF)")
+                    if r.maf and r.maf.status != MAF_VALID:
+                        self._flag_possible_maf_exemption(r, reason)
                         
                 elif (doc == "EMD" or "earnest money" in str(doc).lower()) and status == "Exempted":
                     write_engine_log(f"  - Dynamic Exemption: Waiving EMD requirement for {r.name}. Reason: {reason}")
@@ -2200,18 +2230,17 @@ class LocalRAGAuditEngine(AuditEngine):
                     for ed in emd_names:
                         r.missing_documents.remove(ed)
             
-            # Apply violations dynamically from LLM response
+            # The model may name rules the tender does not contain, so its findings are flagged
+            # for a person to review and do not disqualify the vendor.
             for viol in res.get("violations", []):
                 title = viol.get("title", "")
                 rule = viol.get("rule", "")
                 evidence = viol.get("evidence", "")
-                r.violations.append(Violation(title, rule, evidence))
-                write_engine_log(f"  - Dynamic Violation Detected: {title} ({rule})")
+                r.review_flags.append(Violation(title, rule, evidence))
+                write_engine_log(f"  - Flagged for human review: {title} ({rule})")
                 
         except Exception as e:
-            logger.warning(f"Dynamic RAG document dependency check failed: {e}. Falling back to base rules.")
-            # Fall back to base deterministic python rules
-            super().evaluate_document_dependencies_and_exemptions(r, bid, combined_text)
+            logger.warning(f"Dynamic RAG document dependency check failed: {e}. Only the fixed rules were applied.")
 
     def narrate(self, bid: Dict[str, Any], results: List[VendorResult]) -> Optional[str]:
         """Generates a plain-language executive narrative of the evaluation outcome using local Llama."""
@@ -2222,20 +2251,21 @@ class LocalRAGAuditEngine(AuditEngine):
         dq = [r for r in results if r.disqualified]
         ctx = {
             "tender_id": bid.get("tender_id"),
-            "responsive": [{"name": r.name, "rank": r.rank, "score": r.score,
-                            "summary": r.summary} for r in ranked],
-            "disqualified": [{"name": r.name,
-                              "reasons": [v.title for v in r.violations]} for r in dq],
+            "responsive": [{"name": r.name, "rank": r.rank, "score": r.score, "summary": r.summary,
+                            "flagged_for_human_review": [v.title for v in r.review_flags]} for r in ranked],
+            "disqualified": [{"name": r.name, "reasons": [v.title for v in r.violations],
+                              "flagged_for_human_review": [v.title for v in r.review_flags]} for r in dq],
         }
         
         prompt = ChatPromptTemplate.from_template("""
         You are a PSU tender evaluation officer. Write a concise, formal executive summary (max 120 words) of the evaluation outcome.
         Be factual, cite ranks, scores, and the decisive reasons for disqualification or ranking.
         Do not invent data beyond what is provided in the JSON below.
+        Points flagged for human review are unconfirmed and did not affect any verdict. Never give them as a reason.
         
         JSON evaluation data:
         ---
-        {{ctx_json}}
+        {ctx_json}
         ---
         
         Return ONLY the summary text, no markdown styling, no introduction.
