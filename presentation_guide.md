@@ -31,7 +31,7 @@ graph TD
 3. **Hybrid Search & Fusion:** 
    To find matching clauses, the system queries the vector store using both **Semantic (Dense) Search** and **Keyword (BM25) Search** simultaneously, combining rankings via **Reciprocal Rank Fusion (RRF)**.
 4. **Structured Decision (Layer 3):** 
-   The retrieved context is capped (max 15,000–16,000 characters) and sent to the LLM (Gemini or Groq) with instructions to output a strict, machine-readable JSON object containing the `verdict` (pass/fail/lacking), `evidence` (exact quotes), and `page` number.
+   The retrieved chunks are packed up to a 6,000-token budget, then the context is hard-capped at 15,000 characters (16,000 for technical specs) and sent to the LLM (Gemini or Groq) with instructions to output a strict, machine-readable JSON object containing the `verdict` (pass/fail/lacking), `evidence` (exact quotes), and `page` number.
 
 ---
 
@@ -83,4 +83,4 @@ When presenting to the General Manager, emphasize these key business advantages:
 1. **Zero Hardcoded Rules:** Traditional software requires developers to write custom code for every new tender template. Argus Bid AI reads the Master Tender document, dynamically extracts the requirements, and applies them to the vendors—meaning it works out-of-the-box for a Civil tender, an IT tender, or a Chemical tender.
 2. **Strict Data Privacy:** Unlike uploading documents to public portals (like ChatGPT), Argus Bid AI keeps all data local. It runs fully offline inside IOCL's local network when using the Ollama GPU server mode.
 3. **Evidence-Linked Auditing:** Standard AI tools just give a "Yes" or "No" answer. Argus Bid AI provides **traceable evidence**—for every pass or fail, it quotes the exact document text and links to the specific page number, allowing immediate human verification.
-4. **Massive Efficiency Gains:** A human review of a vendor bid package takes **2 to 3 hours**. Argus Bid AI completes the audit in **under 2 minutes**, eliminating human fatigue and oversight.
+4. **Massive Efficiency Gains:** A manual review of a full tender takes **days**. Argus Bid AI completes the audit in **minutes**, eliminating human fatigue and oversight.
