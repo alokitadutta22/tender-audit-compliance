@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from ai_client import AIClient, AnswerCutOff
-from audit_engine import (READ_CORRUPT, STATUS_DISQUALIFIED, STATUS_REVIEW, AuditEngine, InventoryItem, PQCResult, SpecResult,
+from audit_engine import (READ_CORRUPT, STATUS_DISQUALIFIED, AuditEngine, InventoryItem, PQCResult, SpecResult,
                           VendorResult, Violation)
 
 ELIGIBILITY, DOCUMENT, SPECIFICATION, INFORMATION = "Eligibility", "Document", "Specification", "Information"
@@ -925,8 +925,6 @@ class TenderAI(AuditEngine):
                 "Check these in the papers: " + ", ".join(unanswered[:60])))
         if result.violations:
             result.disqualified, result.status = True, STATUS_DISQUALIFIED
-        elif result.review_flags:
-            result.status = STATUS_REVIEW
 
     def _score(self, r: VendorResult) -> None:
         """The share of the tender's rules that are met. Every rule counts the same, because the weights are the buyer's to set."""

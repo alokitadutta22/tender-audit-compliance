@@ -2475,6 +2475,9 @@ class AuditEngine:
         r.score = round(r.mandatory_score + r.preferred_score, 1)
 
     def _summarize(self, r: VendorResult) -> str:
+        """The last step of an audit, when all points to review are known."""
+        if r.review_flags and not r.disqualified:
+            r.status = STATUS_REVIEW
         summary = self._summarize_verdict(r)
         if r.review_flags:
             count = len(r.review_flags)
@@ -2506,9 +2509,10 @@ class AuditEngine:
         if pref_total:
             bits.append(f"{pref_ok}/{pref_total} preferred features")
         lacking = [s.param for s in r.mandatory_specs if s.status == "lacking"]
-        for param in lacking:
-            bits.append("Data lacking on " + param)
-        return "Responsive:\n" + "\n".join(f"• {b}" for b in bits)
+        bits += ["Data lacking on " + param for param in lacking[:4]]
+        if len(lacking) > 4:
+            bits.append(f"and on {len(lacking) - 4} more specifications")
+        return f"{r.status}:\n" + "\n".join(f"• {b}" for b in bits)
 
     PREFERRED_NOTE = " &mdash; the 30% preferred weighting separates them"
 

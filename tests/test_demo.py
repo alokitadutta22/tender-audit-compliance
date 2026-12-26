@@ -58,7 +58,7 @@ def test_tender_with_a_specification_table_goes_through_the_rules_page(demo_app)
     assert not app.exception
     result, = app.session_state["results"]
     assert [s.status for s in result.mandatory_specs] == ["match", "match", "fail", "match"]
-    assert result.status == "Responsive"
+    assert result.status == "Needs Review"  # not disqualified, but with open points
 
 
 def test_visitors_do_not_see_each_others_work(demo_app, tmp_path):

@@ -72,14 +72,14 @@ def test_answers_beside_the_rows_decide_compliance():
 
 def test_words_on_the_tenders_own_forms_say_nothing_about_the_vendor():
     result = audit()
-    assert result.status == "Responsive"
+    assert result.status == "Needs Review"  # not disqualified, but with open points
     assert not any("Partnership" in t or "Consortium" in t for t in titles(result.violations + result.review_flags))
 
 
 def test_unread_answers_and_small_orders_are_for_a_person_to_judge():
     result = audit(answers=("Yes", "Yes", "Yes", ""), extra="\nTotal Order Value: 1500000")
     assert {"1 of 4 answers not found", "Past orders look too small"} <= set(titles(result.review_flags))
-    assert result.status == "Responsive"
+    assert result.status == "Needs Review"  # not disqualified, but with open points
 
 
 @pytest.mark.parametrize("values, met", [
@@ -98,7 +98,7 @@ def test_missing_authorisation_disqualifies_and_the_checklist_agrees():
 
 def test_gem_bid_number_is_accepted_but_flagged():
     result = audit(maf="GEM/2026/B/1234567")
-    assert result.status == "Responsive"
+    assert result.status == "Needs Review"  # not disqualified, but with open points
     assert "Confirm the GeM bid number" in titles(result.review_flags)
     assert audit(maf="XYZ99Q0001").disqualified
 
