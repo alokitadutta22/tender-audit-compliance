@@ -2087,7 +2087,7 @@ class LocalRAGAuditEngine(AuditEngine):
             self.evaluate_document_dependencies_and_exemptions(result, bid, combined_text, vector_store)
 
             # Step 12: Disqualification checks
-            self._apply_disqualification_gate(result, bid)
+            self._apply_disqualification_gate(result, bid, combined_text)
             write_engine_log(f"[RAG Engine] [{name}] Vendor audit completed. Status: {result.status}")
 
             # Step 13: Scoring and summaries

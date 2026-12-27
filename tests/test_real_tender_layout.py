@@ -163,3 +163,33 @@ def test_checks_that_every_vendor_needs_do_not_change_the_status():
     assert status == engine.STATUS_RESPONSIVE and "1 routine check to confirm" in summary
     status, summary = status_with(routine, engine.Violation("3 of 30 answers not found", "", ""))
     assert status == engine.STATUS_REVIEW and "1 point to review" in summary
+
+
+STRICT = "\nRelaxation of Norms for Startups and MSEs: NOT APPLICABLE"
+
+
+@pytest.mark.parametrize("extra, disqualified", [
+    ("\nTotal Order Value: 1500000", True),                                       # read, and too small
+    ("", True),                                                                   # no order in the papers
+    ("\nTotal Order Value: 5000000", False),
+    ("\n--- PAGE 9 ---\nPurchase Order No. 77/2024 for displays", False),         # an order without a readable value
+    ("\n--- PAGE 9 ---\n[Page could not be read]", False)])
+def test_small_orders_disqualify_only_when_all_papers_were_read(monkeypatch, extra, disqualified):
+    monkeypatch.setattr(sys.modules[__name__], "TENDER", TENDER.replace("--- PAGE 2", STRICT + "\n--- PAGE 2"))
+    assert audit(extra=extra).disqualified is disqualified
+
+
+def test_a_document_that_the_tender_does_not_ask_for_is_a_routine_check():
+    result = audit(name="Orbit Systems", extra="\n--- PAGE 9 ---\nPAN: AAAFO1234C\nPAN: AAAFO1234C\nTotal Order Value: 5000000")
+    assert next(f for f in result.review_flags if f.title == "Partnership Deed Missing").routine
+    assert result.status == "Responsive"
+
+
+def test_datasheet_answers_a_row_that_the_vendors_table_leaves_out():
+    rows = [{"table": "WALL", "label": label, "value": value} for label, value in
+            [("Port Lock", "Yes"), ("Pixel Pitch", "1.5 mm"), ("Diode Type", "SMD"), ("Bit Depth", "16 bit")]]
+    table = "--- PAGE 1 ---\n1 Pixel Pitch 1.5 mm Yes\n2 Diode Type SMD Yes\n3 Bit Depth 16 bit Yes\n"
+    read = lambda page: tender_parsing.SpecTableReader(rows, table + "--- PAGE 2 ---\n" + page).answer(rows[0]).status
+    assert read("Specifications\nSecurity Port Lock Yes\n") == "match"
+    assert read("Specifications\nSecurity Port Lock No\n") == "lacking"
+    assert read("Tender specifications\nPort Lock Yes\n") == "lacking"     # the buyer's words

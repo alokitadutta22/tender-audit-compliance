@@ -2265,7 +2265,7 @@ class AuditEngine:
         self.evaluate_document_dependencies_and_exemptions(result, bid, combined_text)
 
         # 7. Disqualification gate (binary, eligibility-level)
-        self._apply_disqualification_gate(result, bid)
+        self._apply_disqualification_gate(result, bid, combined_text)
 
         # 8. Weighted compliance score (only meaningful if responsive)
         self._score(result)
@@ -2308,7 +2308,7 @@ class AuditEngine:
         result.summary = self._summarize(result)
         return result
 
-    def _apply_disqualification_gate(self, r: VendorResult, bid: Dict[str, Any]) -> None:
+    def _apply_disqualification_gate(self, r: VendorResult, bid: Dict[str, Any], vendor_text: str = "") -> None:
         tender_id = bid.get("tender_id", "")
         maf_required = "Manufacturer's Authorization Form (MAF)" in bid.get("mandatory_docs", [])
 
@@ -2359,15 +2359,21 @@ class AuditEngine:
         for p in r.pqc:
             if p.label == tender_parsing.ORDER_VALUE_LABEL:
                 # Order dates and similar items need a person, and so do orders that could not be read.
-                relaxation = ("This tender allows no relaxation for MSEs or startups."
-                              if tender_parsing.rules_out_relaxation(getattr(self, "bid_text", "") or bid.get("raw", ""))
+                bid_text = getattr(self, "bid_text", "") or bid.get("raw", "")
+                strict = tender_parsing.rules_out_relaxation(bid_text)
+                relaxation = ("This tender allows no relaxation for MSEs or startups." if strict
                               else "Check whether the tender relaxes this for MSEs or startups.")
-                r.review_flags.append(Violation(
-                    "Confirm the past orders" if p.passed else "Past orders look too small",
-                    f"Orders in the last five years for similar items: {p.required}.",
-                    f"{p.provided}. " + ("Check their dates and that the items are similar."
-                                         if p.passed else f"Check for orders that were not read. {relaxation}"),
-                    routine=p.passed))
+                asked = f"Orders in the last five years for similar items: {p.required}."
+                if p.passed:
+                    r.review_flags.append(Violation("Confirm the past orders", asked,
+                                                    f"{p.provided}. Check their dates and that the items are similar.", routine=True))
+                elif not strict or self._may_have_unread_orders(r, vendor_text, bid_text):
+                    r.review_flags.append(Violation("Past orders look too small", asked,
+                                                    f"{p.provided}. Check for orders that were not read. {relaxation}"))
+                else:
+                    r.violations.append(Violation("Pre-Qualification Failure — Past orders too small" if "Highest" in p.provided
+                                                  else "Pre-Qualification Failure — No past orders found", asked,
+                                                  f"{p.provided}. Every page of the papers was read. {relaxation}"))
             elif not p.passed:
                 r.violations.append(Violation(
                     f"Pre-Qualification Failure — {p.label}",
@@ -2376,6 +2382,13 @@ class AuditEngine:
 
         r.disqualified = len(r.violations) > 0
         r.status = STATUS_DISQUALIFIED if r.disqualified else STATUS_RESPONSIVE
+
+    @staticmethod
+    def _may_have_unread_orders(r: VendorResult, vendor_text: str, bid_text: str) -> bool:
+        """Whether a past order can be on a page that was not read, or was read without its value."""
+        return (not vendor_text or any(i.readability == READ_CORRUPT for i in r.inventory)
+                or bool(re.search(r"--- PAGE \d+ ---\s*\[Page could not be read\]", vendor_text))
+                or tender_parsing.has_order_without_value(tender_parsing.vendor_own_text(vendor_text, bid_text)))
 
     @staticmethod
     def _flag_possible_maf_exemption(r: VendorResult, reason: str) -> None:
@@ -2401,16 +2414,18 @@ class AuditEngine:
     @staticmethod
     def _flag_unread_answers(r: VendorResult, bid: Dict[str, Any]) -> None:
         """Says when the vendor's answers are missing or unreadable, so that a low score is not taken as a refusal."""
-        tables: Dict[str, List[str]] = {}
+        tables: Dict[str, List[Tuple[str, str]]] = {}
         for spec, result in zip(bid.get("mandatory_specs", []), r.mandatory_specs):
             if spec.get("row"):
-                tables.setdefault(spec["row"]["table"], []).append(result.status)
-        for table, statuses in tables.items():
-            unread = statuses.count("lacking")
+                tables.setdefault(spec["row"]["table"], []).append((spec["row"]["label"], result.status))
+        for table, answers in tables.items():
+            unread = [label for label, status in answers if status == "lacking"]
             if unread:
+                rows = "" if len(unread) == len(answers) else (
+                    f" Check: {', '.join(unread[:5])}" + (f" and {len(unread) - 5} more." if len(unread) > 5 else "."))
                 r.review_flags.append(Violation(
-                    f"{unread} of {len(statuses)} answers not found", f"Specifications of {table}",
-                    "No clear answer could be read. The vendor may have left it out, or written it by hand or on a scan."))
+                    f"{len(unread)} of {len(answers)} answers not found", f"Specifications of {table}",
+                    "No clear answer could be read. The vendor may have left it out, or written it by hand or on a scan." + rows))
 
     def evaluate_document_dependencies_and_exemptions(self, r: VendorResult, bid: Dict[str, Any], combined_text: str, vector_store: Any = None) -> None:
         # The vendor sends the tender's forms back, so only the text that the vendor added counts.
@@ -2420,9 +2435,11 @@ class AuditEngine:
         low_text = combined_text.lower()
 
         def report(title: str, requirement: str, finding: str, asked_for: str) -> None:
-            """A document that the tender asks for disqualifies when missing. Any other is for a person to judge."""
-            target = r.violations if re.search(asked_for, low_bid) else r.review_flags
-            target.append(Violation(title, requirement, finding))
+            """A document that the tender asks for disqualifies when missing. Any other is only worth a look."""
+            if re.search(asked_for, low_bid):
+                r.violations.append(Violation(title, requirement, finding))
+            else:
+                r.review_flags.append(Violation(title, requirement, f"{finding} This tender does not ask for it.", routine=True))
 
         # Check if bidder has a valid Udyam certificate
         has_udyam = bool(re.search(r"\budyam-[a-z]{2}-\d{2}-\d{7}\b", low_text))

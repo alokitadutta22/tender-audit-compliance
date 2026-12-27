@@ -162,6 +162,7 @@ class SpecTableReader:
             self.tables_of.setdefault(pattern.lower(), set()).add(r["table"])
             self.hits += [(r["table"], m.start()) for m in self._find(pattern)]
         self.smallest_group = min(3, len(bid_rows))
+        self.datasheets = self._datasheets()
 
     def _find(self, pattern: str) -> List["re.Match[str]"]:
         return list(re.finditer(r"(?<![^\W_])" + pattern, self.text, re.I | re.S))
@@ -169,20 +170,41 @@ class SpecTableReader:
     def answer(self, row: Dict[str, Any]) -> RowAnswer:
         best = RowAnswer("lacking", "", -1)
         pattern = _row_pattern(row["label"], row["value"])
-        matches = [m for m in self._find(pattern) if self._in_table(row["table"], pattern, m.start())]
-        if not matches:     # a value of several lines can have its first line above the row in the tender
-            loose = _row_pattern(row["label"]) + r"\b.{1,70}?" + _row_pattern(row["value"])
-            matches = [m for m in self._find(loose) if self._in_table(row["table"], pattern, m.start())]
-        if not matches:     # a parameter of two lines can have the row's number at the start of the second line
-            wrapped = _row_pattern(row["label"], row["value"], between=r"[\W_]*(?:\n[ \t]*\d{1,2}[ \t]+)?")
-            matches = [m for m in self._find(wrapped) if self._in_table(row["table"], pattern, m.start())]
-        for m in matches:
-            found = RowAnswer(*self._read_answer(row, m.end()), m.start())
-            if found.status == "match":
-                return found
-            if best.position < 0 or (best.status == "lacking" and (found.status == "fail" or not best.text)):
-                best = found
-        return best
+        # A value of several lines can have its first line above the row in the tender.
+        loose = _row_pattern(row["label"]) + r"\b.{1,70}?" + _row_pattern(row["value"])
+        # A parameter of two lines can have the row's number at the start of the second line.
+        wrapped = _row_pattern(row["label"], row["value"], between=r"[\W_]*(?:\n[ \t]*\d{1,2}[ \t]+)?")
+        for way in (pattern, loose, wrapped):
+            for m in self._find(way):
+                in_datasheet = any(start <= m.start() < start + len(page) for start, page in self.datasheets)
+                if in_datasheet or not self._in_table(row["table"], pattern, m.start()):
+                    continue
+                found = RowAnswer(*self._read_answer(row, m.end()), m.start())
+                if found.status == "match":
+                    return found
+                if best.position < 0 or (best.status == "lacking" and (found.status == "fail" or not best.text)):
+                    best = found
+            if best.status == "fail":
+                return best
+        return best if best.text else self._in_datasheet(row) or best
+
+    def _in_datasheet(self, row: Dict[str, Any]) -> Optional[RowAnswer]:
+        """The tender's value on one line of the product's own datasheet. A numbered line is a row of the tender's table."""
+        line = re.compile(r"^(?!\s*\|?\s*\d{1,2}[\s|.])[^\n]{0,40}?(?<![^\W_])" + _row_pattern(row["label"])
+                          + r"\b[^\n]{0,70}?" + _row_pattern(row["value"]) + r"(?![^\W_])", re.I | re.M)
+        for start, page in self.datasheets:
+            m = line.search(page)
+            if m:
+                return RowAnswer("match", "on the datasheet", start + m.start())
+        return None
+
+    def _datasheets(self) -> List[Tuple[int, str]]:
+        """Pages that have "Specifications" as a heading and have no column for the bidder's answer."""
+        starts = [m.end() for m in PAGE_MARKER.finditer(self.text)] or [0]
+        pages = [(start, re.split(r"--- (?:PAGE|FILE)", self.text[start:end])[0])
+                 for start, end in zip(starts, starts[1:] + [len(self.text)])]
+        return [(start, page) for start, page in pages if re.search(r"^\W*(?:\w+\W+){0,3}specifications?\W*$", page[:400], re.I | re.M)
+                and not re.search(r"complian|tender|\bbid", page, re.I)]
 
     def _in_table(self, table: str, pattern: str, pos: int) -> bool:
         """Whether this is a filled-in copy of the table, judged by the rows around it."""
@@ -372,6 +394,13 @@ def find_orders(vendor_text: str) -> List[Tuple[float, int]]:
         if key not in orders or value > orders[key][0]:
             orders[key] = (value, m.start())
     return sorted(orders.values(), reverse=True)
+
+
+def has_order_without_value(own_text: str) -> bool:
+    """Whether a page of the vendor's papers names an order but no value was found on it, so the list of orders may not be complete."""
+    order = (r"\b(?:purchase|work|supply)\s+order\s*(?:no|number|ref)\b(?!\W*GEMC|\s*submitted)"
+             r"|\bP\.?\s?O\.?\s*(?:no|number)\b(?!\W*GEMC|\s*submitted).{0,200}?\d{6}")
+    return any(re.search(order, page, re.I | re.S) and not find_orders(page) for _, page in split_pages(own_text))
 
 
 def meets_order_criterion(orders: List[Tuple[float, int]], choices: List[Tuple[int, float]]) -> bool:
