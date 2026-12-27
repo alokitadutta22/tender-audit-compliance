@@ -11,20 +11,27 @@
 from __future__ import annotations
 
 import html
+import logging
 import os
-import pickle
 import re
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import streamlit as st
 import streamlit.components.v1 as components
 
+from ai_models import GEMINI_MODELS, GROQ_MODELS
+
+# PostgreSQL storage. Not reloaded like the modules below, because it holds the connection pool.
+import database
+
 # Import core audit engine logic and models with forced reload to clear Streamlit's cache
 import importlib
+import tender_parsing
 import audit_engine
+importlib.reload(tender_parsing)
 importlib.reload(audit_engine)
 from audit_engine import (
     AuditEngine,
@@ -41,6 +48,7 @@ from audit_engine import (
     MASTER_BID_TEXT,
     STATUS_RESPONSIVE,
     STATUS_DISQUALIFIED,
+    STATUS_REVIEW,
     MAF_VALID,
     MAF_INVALID,
     MAF_MISSING,
@@ -48,6 +56,10 @@ from audit_engine import (
     READ_LOW,
     READ_CORRUPT
 )
+
+import run_log
+import ai_client
+import tender_ai
 
 # Import Local RAG engine dynamically with forced reload to clear Streamlit's cache (Reload Trigger 1)
 try:
@@ -79,6 +91,16 @@ from ui_styles import (
     custom_spinner
 )
 
+# Set by demo/streamlit_app.py for the public link, where strangers share one server:
+# no saved work, no uploads kept on disk, no access to server folders, no AI modes.
+PUBLIC_DEMO = os.environ.get("ARGUS_PUBLIC_DEMO") == "1"
+
+DETERMINISTIC_MODE = "Deterministic Base Engine (Zero-AI / Fast)"
+
+# Where the rules come from in the AI modes.
+RULES_FROM_TENDER = "Only from this tender (AI reads them)"
+RULES_BUILT_IN = "Built-in rules, AI fills the gaps"
+
 # Inject the loading screen at startup
 # inject_custom_loading_screen()
 
@@ -86,8 +108,6 @@ from ui_styles import (
 # ===========================================================================
 # SECTION 9 — STREAMLIT APPLICATION STATE & CACHING
 # ===========================================================================
-CACHE_FILE = ".sentinel_cache.pkl"
-
 def serialize_results(results: Optional[List[Any]]) -> Optional[List[Dict[str, Any]]]:
     if results is None:
         return None
@@ -173,6 +193,10 @@ def serialize_results(results: Optional[List[Any]]) -> Optional[List[Dict[str, A
             "missing_documents": r.missing_documents,
             "disqualified": r.disqualified,
             "violations": violations_list,
+            "review_flags": [
+                {"title": v.title, "requirement": v.requirement, "finding": v.finding, "routine": v.routine}
+                for v in r.review_flags
+            ],
             "score": r.score,
             "mandatory_score": r.mandatory_score,
             "preferred_score": r.preferred_score,
@@ -212,6 +236,7 @@ def deserialize_results(serialized: Optional[List[Dict[str, Any]]]) -> Optional[
             missing_documents=d.get("missing_documents", []),
             disqualified=d.get("disqualified", False),
             violations=violations,
+            review_flags=[Violation(**v) for v in d.get("review_flags", [])],
             score=d.get("score", 0.0),
             mandatory_score=d.get("mandatory_score", 0.0),
             preferred_score=d.get("preferred_score", 0.0),
@@ -250,10 +275,13 @@ def deserialize_audit_cache(serialized: Dict[str, Dict[str, Any]]) -> Dict[str, 
     return cache
 
 
-def save_state_to_disk() -> None:
+def save_state() -> None:
+    """Saves the workspace to PostgreSQL. Without a database, work lasts for the browser session only."""
+    if PUBLIC_DEMO or not database.is_configured():
+        return
     ss = st.session_state
     try:
-        data = {
+        database.save_workspace({
             "bid_text": ss.get("bid_text", ""),
             "bid_source": ss.get("bid_source", ""),
             "bid_file_id": ss.get("bid_file_id", ""),
@@ -272,57 +300,38 @@ def save_state_to_disk() -> None:
             "bid_paths": ss.get("bid_paths", {}),
             "pipeline_stage": ss.get("pipeline_stage", "upload"),
             "bid_confirmed": ss.get("bid_confirmed", False),
-        }
-        tmp_file = CACHE_FILE + ".tmp"
-        with open(tmp_file, "wb") as f:
-            pickle.dump(data, f)
-        os.replace(tmp_file, CACHE_FILE)
+            "log_events": ss.get("log_events", []),
+        })
     except Exception as e:
-        import traceback
-        err_str = traceback.format_exc()
-        with open("error_log.txt", "w") as f:
-            f.write(err_str)
-        st.error(f"Cache Save Error: {err_str}")
+        logging.exception("Saving to PostgreSQL failed")
+        st.error(f"Could not save to the database: {e}")
 
-def load_state_from_disk() -> bool:
+
+def load_state() -> bool:
+    """Restores the last saved workspace. Returns False if there is nothing to restore."""
+    if PUBLIC_DEMO or not database.is_configured():
+        return False
     ss = st.session_state
-    if not os.path.exists(CACHE_FILE):
-        return False
     try:
-        with open(CACHE_FILE, "rb") as f:
-            data = pickle.load(f)
-        ss.bid_text = data.get("bid_text", "")
-        ss.bid_source = data.get("bid_source", "")
-        ss.bid_file_id = data.get("bid_file_id", "")
-        ss.bid_files = data.get("bid_files", {})
-        ss.vendor_files = data.get("vendor_files", {})
-        ss.vendor_errors = data.get("vendor_errors", {})
-        ss.bid = data.get("bid")
-        ss.results = deserialize_results(data.get("results"))
-        ss.xai = data.get("xai", [])
-        ss.narrative = data.get("narrative", None)
-        ss.processed = data.get("processed", False)
-        ss.audit_cache = deserialize_audit_cache(data.get("audit_cache", {}))
-        ss.last_bid_hash = data.get("last_bid_hash", "")
-        ss.vendor_mtime = data.get("vendor_mtime", {})
-        ss.vendor_paths = data.get("vendor_paths", {})
-        ss.bid_paths = data.get("bid_paths", {})
-        ss.pipeline_stage = data.get("pipeline_stage", "upload")
-        ss.bid_confirmed = data.get("bid_confirmed", False)
-        return True
-    except EOFError:
-        if os.path.exists(CACHE_FILE):
-            os.remove(CACHE_FILE)
-        return False
+        data = database.load_workspace()
     except Exception as e:
-        import traceback
-        st.error(f"Cache Load Error: {traceback.format_exc()}")
+        logging.exception("Loading from PostgreSQL failed")
+        st.error(f"Could not load from the database: {e}")
         return False
+    if data is None:
+        return False
+
+    data["results"] = deserialize_results(data["results"])
+    data["audit_cache"] = deserialize_audit_cache(data["audit_cache"])
+    for key, value in data.items():
+        ss[key] = value
+    return True
+
 
 def init_state() -> None:
     ss = st.session_state
     if "bid_text" not in ss:
-        if not load_state_from_disk():
+        if not load_state():
             ss.setdefault("bid_text", "")
             ss.setdefault("bid_source", "")
             ss.setdefault("bid_file_id", "")
@@ -356,57 +365,71 @@ def generate_dynamic_demo_bidders(bid: Dict[str, Any]) -> Dict[str, Dict[str, st
         
     mand_specs = bid.get("mandatory_specs", [])
     pref_specs = bid.get("preferred_specs", [])
-    
+    pqc = {c["key"]: c.get("threshold") for c in bid.get("pqc", [])}
+    years = int(pqc.get("experience") or 3)
+    turnover = float(pqc.get("turnover") or 5)
+
+    def spec_line(s: Dict[str, Any], factor: float = 1.0) -> str:
+        """One datasheet line. factor scales the tender's number, so below 1 misses a minimum."""
+        value, unit = s.get("required_value"), s.get("unit", "")
+        if s.get("op") == "gt_bonus":
+            return f"- {s['label']}: {int(s.get('baseline', 36) * 5 / 3)} {unit}\n"
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"- {s['label']}: Provided. {'' if isinstance(value, bool) or value is None else value}\n"
+        number = f"{value * factor:g}"
+        return f"- {s['label']}: {number} x 1G/10G ports plus 4 x 40G uplink ports\n" if unit == "ports" else f"- {s['label']}: {number} {unit}\n"
+
+    def maf(vendor: str) -> str:
+        return (
+            f"OEM LETTERHEAD: Manufacturer's Authorization Form (MAF)\nTender No. {tender_id}\nDate: 12/01/2026\n"
+            f"We hereby authorize M/s {vendor} to bid, supply and support our products, with full OEM warranty "
+            "and technical support for the duration of the contract.\n"
+            "Signed and stamped, Authorized Signatory (OEM)."
+        )
+
+    def declarations(vendor: str, pan: str, gstin: str, local_content: int) -> str:
+        return (
+            f"Annexure-I Bidder Details: M/s {vendor}. PAN Card No. {pan}. GST Registration, GSTIN {gstin}.\n"
+            "Annexure-III Bid Security Declaration: We declare that we will be suspended if we withdraw or modify our bid.\n"
+            "Annexure-IV Insolvency Declaration: We declare that we are not undergoing insolvency or bankruptcy proceedings.\n"
+            "Annexure-V Blacklisting Declaration: We declare that we are not blacklisted or holiday listed.\n"
+            f"Annexure-X Local Content Certificate: Minimum local content is {local_content}%."
+        )
+
+    def gem_profile(vendor: str) -> str:
+        return f"Government e-Marketplace (GeM)\nGeM Registration Certificate / Seller Profile\nSeller: M/s {vendor}. Status: Active."
+
+    def balance_sheet(vendor: str, amount: float) -> str:
+        return (
+            f"AUDITED BALANCE SHEET AND PROFIT & LOSS STATEMENT\nM/s {vendor}\n"
+            f"Average annual turnover, last three financial years: INR {amount:g} Crore.\nAudited by a Chartered Accountant."
+        )
+
     # 1. Delta Systems (Fully Compliant)
-    delta_maf = f"OEM Manufacturer's Authorization Form (MAF) for Tender {tender_id}.\nWe hereby authorize M/s Delta Systems to bid, supply and support our products for the duration of the contract."
-    
-    delta_specs = f"TECHNICAL COMPLIANCE DATASHEET — DELTA SYSTEMS\nProposed Model: DS-Premium-Compliant-Model\n"
-    for s in mand_specs:
-        req_val = s.get("required_value", "Compliant")
-        delta_specs += f"- {s['label']}: Proposed compliant value meeting {req_val} {s.get('unit', '')}\n"
-    for s in pref_specs:
-        req_val = s.get("required_value", "Compliant")
-        delta_specs += f"- {s['label']}: Proposed compliant value meeting {req_val} {s.get('unit', '')}\n"
-        
-    delta_exp = f"COMPLETED WORK ORDERS & CERTIFICATES\n"
-    delta_exp += f"Order 1: Supply to IOCL of similar equipment. Value: INR 45 Lakhs. Completed successfully.\n"
-    delta_exp += f"Order 2: Supply to ONGC. Value: INR 35 Lakhs. Completed successfully.\n"
-    delta_exp += f"Order 3: Supply to BHEL. Value: INR 25 Lakhs. Completed successfully.\n"
-    
-    delta_decl = (
-        "Annexure-I Bidder Details: PAN AAACT9901M, GSTIN 27AAACT9901M1Z5, SAP Code 500192.\n"
-        "Annexure-III Bid Security Declaration: We declare that we will be suspended if we withdraw or modify our bid.\n"
-        "Annexure-IV Insolvency Declaration: We declare that we are not undergoing insolvency or bankruptcy proceedings.\n"
-        "Annexure-V Blacklisting Declaration: We declare that we are not blacklisted or holiday listed.\n"
-        "Annexure-X Local Content Certificate: Minimum local content is 55%."
+    delta_specs = "TECHNICAL COMPLIANCE DATASHEET — DELTA SYSTEMS\nProposed Model: DS-Premium-Compliant-Model\n"
+    # 5/3 of the minimum warranty (60 months for 36) also earns the extended warranty points.
+    delta_specs += "".join(spec_line(s, 5 / 3 if s.get("key") == "warranty" else 1.0) for s in mand_specs + pref_specs)
+    delta_exp = (
+        "COMPLETED WORK ORDERS & EXPERIENCE CERTIFICATES\n"
+        f"The bidder has {years + 4} years of experience in supply and commissioning of similar equipment.\n"
+        "Order 1: Supply to IOCL of similar equipment. Value: INR 45 Lakhs. Completed successfully.\n"
+        "Order 2: Supply to ONGC. Value: INR 35 Lakhs. Completed successfully.\n"
+        "Order 3: Supply to BHEL. Value: INR 25 Lakhs. Completed successfully.\n"
     )
-    
-    # 2. Vibrant IT (Partially Compliant)
-    vibrant_maf = f"OEM Authorization Letter for Tender {tender_id}.\nWe authorize M/s Vibrant IT to quote and support our hardware solutions."
-    
-    vibrant_specs = f"TECHNICAL DATASHEET — VIBRANT IT\nProposed Model: VIT-Standard-Model\n"
-    # Fails first spec parameter slightly to test less-compliant scoring logic
-    for i, s in enumerate(mand_specs):
-        if i == 0 and s.get("op") in ("gte", "lte"):
-            vibrant_specs += f"- {s['label']}: Proposed value fails to meet the requirement (offering non-compliant variant)\n"
-        else:
-            req_val = s.get("required_value", "Compliant")
-            vibrant_specs += f"- {s['label']}: Proposed compliant value meeting {req_val} {s.get('unit', '')}\n"
-    for s in pref_specs:
-        req_val = s.get("required_value", "Compliant")
-        vibrant_specs += f"- {s['label']}: Proposed compliant value meeting {req_val} {s.get('unit', '')}\n"
-        
-    vibrant_exp = f"COMPLETED CONTRACTS\n"
-    vibrant_exp += f"Order 1: Supply of similar systems to GAIL. Value: INR 38.5 Lakhs. Completed successfully.\n"
-    
-    vibrant_decl = (
-        "Annexure-I Bidder Details: PAN AAABT1102K, GSTIN 27AAABT1102K1Z9.\n"
-        "Annexure-III Bid Security Declaration: We declare that we will be suspended if we withdraw or modify our bid.\n"
-        "Annexure-IV Insolvency Declaration: We declare that we are not undergoing insolvency or bankruptcy proceedings.\n"
-        "Annexure-V Blacklisting Declaration: We declare that we are not blacklisted.\n"
-        "Annexure-X Local Content Certificate: Minimum local content is 60%."
+
+    # 2. Vibrant IT (Eligible, but misses one minimum and offers fewer preferred features)
+    missed = next((s for s in mand_specs
+                   if s.get("op") == "gte" and isinstance(s.get("required_value"), (int, float))
+                   and not isinstance(s.get("required_value"), bool)), None)
+    vibrant_specs = "TECHNICAL DATASHEET — VIBRANT IT\nProposed Model: VIT-Standard-Model\n"
+    vibrant_specs += "".join(spec_line(s, 0.75 if s is missed else 1.0) for s in mand_specs)
+    vibrant_specs += "".join(spec_line(s) for s in pref_specs[:2])
+    vibrant_exp = (
+        "COMPLETED CONTRACTS & EXPERIENCE\n"
+        f"The bidder has {years + 1} years of experience in supply of similar systems.\n"
+        "Order 1: Supply of similar systems to GAIL. Value: INR 38.5 Lakhs. Completed successfully.\n"
     )
-    
+
     # 3. Cyber Infosys (Non-Compliant)
     cyber_maf = f"OEM Letterhead: We authorize M/s Cyber Infosys to supply computer accessories for Tender {tender_id}."
     
@@ -420,16 +443,20 @@ def generate_dynamic_demo_bidders(bid: Dict[str, Any]) -> Dict[str, Dict[str, st
     
     return {
         "Delta Systems": {
-            "maf.pdf": delta_maf,
+            "maf.pdf": maf("Delta Systems"),
             "datasheet.pdf": delta_specs,
             "experience.pdf": delta_exp,
-            "declarations.pdf": delta_decl
+            "declarations.pdf": declarations("Delta Systems", "AAACT9901M", "27AAACT9901M1Z5", 55),
+            "gem_registration.pdf": gem_profile("Delta Systems"),
+            "balance_sheet.pdf": balance_sheet("Delta Systems", round(turnover * 2.4, 1))
         },
         "Vibrant IT": {
-            "maf.pdf": vibrant_maf,
+            "maf.pdf": maf("Vibrant IT"),
             "datasheet.pdf": vibrant_specs,
             "experience.pdf": vibrant_exp,
-            "declarations.pdf": vibrant_decl
+            "declarations.pdf": declarations("Vibrant IT", "AAABT1102K", "27AAABT1102K1Z9", 60),
+            "gem_registration.pdf": gem_profile("Vibrant IT"),
+            "balance_sheet.pdf": balance_sheet("Vibrant IT", round(turnover * 1.4, 1))
         },
         "Cyber Infosys": {
             "maf.pdf": cyber_maf,
@@ -461,19 +488,20 @@ def load_demo() -> None:
     ss.bid_confirmed = False
     ss.pipeline_stage = "rules_review"
     ss.bid_uploader_key += 1
-    save_state_to_disk()
+    save_state()
 
 
 def reset_all() -> None:
     for k in ["bid_text", "bid_source", "bid_file_id", "bid_files", "vendor_files", "vendor_errors",
               "results", "bid", "xai", "narrative", "processed", "bid_uploader_key", "audit_cache", "last_bid_hash",
-              "vendor_mtime", "vendor_paths", "bid_paths", "pipeline_stage", "bid_confirmed"]:
+              "vendor_mtime", "vendor_paths", "bid_paths", "pipeline_stage", "bid_confirmed", "log_events", "ai_answers"]:
         st.session_state.pop(k, None)
-    if os.path.exists(CACHE_FILE):
+    if database.is_configured():
         try:
-            os.remove(CACHE_FILE)
-        except OSError:
-            pass
+            database.delete_workspace()
+        except Exception as e:
+            logging.exception("Deleting from PostgreSQL failed")
+            st.error(f"Could not clear the database: {e}")
     import shutil
     if os.path.exists(".sentinel_cache_files"):
         try:
@@ -482,12 +510,148 @@ def reset_all() -> None:
             pass
     init_state()
 
+def save_upload(uploaded_file: Any) -> Optional[str]:
+    """Keeps an uploaded file on disk for the page viewer. Returns None if it was not kept."""
+    if PUBLIC_DEMO:
+        return None
+    try:
+        os.makedirs(".sentinel_cache_files", exist_ok=True)
+        path = os.path.join(".sentinel_cache_files", uploaded_file.name)
+        with open(path, "wb") as fp:
+            fp.write(uploaded_file.getvalue())
+        return path
+    except Exception:
+        return None
+
+
 def get_vendor_files_hash(files: Dict[str, str]) -> str:
     import hashlib
     import json
     sorted_items = sorted(files.items())
     serialized = json.dumps(sorted_items)
     return hashlib.sha256(serialized.encode('utf-8')).hexdigest()
+
+
+def session_log() -> run_log.RunLog:
+    """The run log of this visitor. It lives in the session, so nobody sees another person's files."""
+    return run_log.RunLog(st.session_state.setdefault("log_events", []))
+
+
+def read_and_log(uploaded: Any, owner: str) -> Tuple[str, Optional[str]]:
+    stats: Dict[str, Any] = {}
+    text, error = read_uploaded_file(uploaded, enable_ocr=True, stats=stats)
+    session_log().add("file", owner=owner, name=uploaded.name, **stats)
+    return text, error
+
+
+def rules_come_from_tender() -> bool:
+    ss = st.session_state
+    return (not PUBLIC_DEMO and ss.get("engine_mode", DETERMINISTIC_MODE) != DETERMINISTIC_MODE
+            and ss.get("rules_from", RULES_FROM_TENDER) == RULES_FROM_TENDER)
+
+
+def make_tender_ai(log: run_log.RunLog) -> tender_ai.TenderAI:
+    """The engine without built-in rules, on the model chosen in the sidebar."""
+    ss = st.session_state
+    mode = ss.engine_mode
+    answers = ss.setdefault("ai_answers", {})
+    if mode == "Local Llama RAG (Ollama)":
+        url = ss.get("ollama_url", "http://localhost:11434")
+        model = ss.get("ollama_model_name", "qwen2.5:7b")
+        installed = ai_client.ollama_models(url)
+        if installed is None:
+            raise ai_client.AIError(f"Ollama is not running at {url}. Start the Ollama app and try again. "
+                                    "Nothing was sent to a cloud model.")
+        if model not in installed:
+            raise ai_client.AIError(f"The model {model} is not installed in Ollama. Run this in a terminal: ollama pull {model}")
+        client = ai_client.AIClient(ai_client.OLLAMA, model, base_url=url, log=log, answers=answers)
+    else:
+        groq = mode == "Cloud RAG (Groq)"
+        name, setting, models = ("Groq", "groq", GROQ_MODELS) if groq else ("Gemini", "gemini", GEMINI_MODELS)
+        key = ss.get(f"{setting}_key", "").strip()
+        if not key:
+            raise ai_client.AIError(f"Enter your {name} API key in the sidebar first.")
+        client = ai_client.AIClient(ai_client.GROQ if groq else ai_client.GEMINI,
+                                    ss.get(f"{setting}_model_name", models[0]), key, log=log, answers=answers)
+    engine = tender_ai.TenderAI(client)
+    engine.bid_source = ss.bid_source
+    return engine
+
+
+def show_live(log: run_log.RunLog, placeholder: Any, title: str, percent: Callable[[], float]) -> None:
+    """Scrolls to the top, where the progress is, and shows the title and the newest lines of the log while the AI works."""
+    newest: List[str] = []
+
+    def update(text: str) -> None:
+        newest.append(text)
+        terminal = re.sub(r"(?m)^\s+", "", render_audit_terminal(1, title, percent()))  # indented HTML would show as code
+        lines = "<br>".join(html.escape(line) for line in newest[-6:])
+        placeholder.markdown(f'{terminal}<div style="font-size: 12px; font-family: monospace;">{lines}</div>', unsafe_allow_html=True)
+
+    log.on_event = update
+    update("Starting")
+    components.html("<script>const m = window.parent.document.querySelector('[data-testid=\"stMain\"]'); if (m) m.scrollTo(0, 0);"
+                    "</script>", height=0)
+
+
+def read_tender_rules() -> bool:
+    """Reads the rules of the loaded tender with the chosen engine. Returns False if the AI could not do it."""
+    ss = st.session_state
+    if rules_come_from_tender():
+        placeholder = st.empty()
+        log = session_log()
+        show_live(log, placeholder, "Reading the rules from the tender...", lambda: 0.0)
+        try:
+            ss.bid = make_tender_ai(log).parse_master_bid(ss.bid_text)
+        except ai_client.AIError as e:
+            placeholder.empty()
+            st.error(str(e))
+            return False
+        placeholder.empty()
+    else:
+        ss.bid = AuditEngine().parse_master_bid(ss.bid_text)
+    for k in [k for k in ss if str(k).startswith("rr_")]:
+        del ss[k]
+    ss.audit_cache = {}
+    ss.bid_confirmed = False
+    ss.results = None
+    ss.processed = False
+    ss.pipeline_stage = "rules_review"
+    save_state()
+    return True
+
+
+def run_tender_ai_audit() -> None:
+    ss = st.session_state
+    names = list(ss.vendor_files)
+    placeholder, log = st.empty(), session_log()
+    try:
+        engine = make_tender_ai(log)
+        results = []
+        for i, name in enumerate(names):
+            files = ss.vendor_files[name]
+            files_hash = get_vendor_files_hash({**files, "": repr((ss.bid["rules"], engine.client.provider, engine.client.model))})
+            done = ss.audit_cache.get(name)
+            if not done or done["hash"] != files_hash:
+                show_live(log, placeholder, f"Checking {name} ({i + 1}/{len(names)})...", lambda i=i: 100.0 * i / len(names))
+                errors = ss.vendor_errors.get(name, {})
+                done = {"hash": files_hash, "result": engine.analyze_vendor(name, files, errors, ss.bid)}
+                ss.audit_cache[name] = done
+                save_state()  # a run can take long, so keep every finished vendor
+            results.append(done["result"])
+    except ai_client.AIError as e:
+        placeholder.empty()
+        ss.pipeline_stage = "rules_review"
+        st.error(f"The audit stopped: {e} Vendors that are done are kept, so the next run goes on from there.")
+        render_run_log()
+        st.stop()
+    placeholder.empty()
+    ss.xai = engine.rank_and_explain(results)
+    ss.narrative = None
+    ss.results = results
+    ss.processed = True
+    ss.pipeline_stage = "upload"
+    save_state()
 
 
 def run_audit(api_key: str, model: str) -> None:
@@ -499,6 +663,19 @@ def run_audit(api_key: str, model: str) -> None:
         pass
 
     ss = st.session_state
+    if ss.get("bid") and ("rules" in ss.bid) != rules_come_from_tender():
+        ss.bid = None  # read by the other engine
+    if not ss.get("bid") and not read_tender_rules():
+        return
+    if not ss.get("bid_confirmed", False):
+        ss.pipeline_stage = "rules_review"
+        save_state()
+        st.rerun()
+    if rules_come_from_tender():
+        run_tender_ai_audit()
+        return
+    session_log().add("note", text=f"Audit with built-in rules: {ss.get('engine_mode', DETERMINISTIC_MODE)}")
+
     import hashlib
     
     # Invalidate cache if Master Bid text changes
@@ -510,6 +687,10 @@ def run_audit(api_key: str, model: str) -> None:
     mode = ss.get("engine_mode", "Deterministic Base Engine (Zero-AI / Fast)")
     engine = None
     
+    if mode != "Deterministic Base Engine (Zero-AI / Fast)" and HAS_RAG_ENGINE and not database.is_configured():
+        st.error("❌ The RAG modes need PostgreSQL with pgvector. Set DATABASE_URL (see the README), or switch to the Deterministic Base Engine.")
+        return
+
     # Dynamic self-healing fallback wrapper
     try:
         if mode == "Deterministic Base Engine (Zero-AI / Fast)":
@@ -576,7 +757,7 @@ def run_audit(api_key: str, model: str) -> None:
                     return
             
             engine = LocalRAGAuditEngine(
-                model_name=ss.get("groq_model_name", "llama-3.3-70b-versatile"),
+                model_name=ss.get("groq_model_name", GROQ_MODELS[0]),
                 mode="groq",
                 api_key=groq_key,
                 gemini_api_key=gemini_api_key,
@@ -589,7 +770,7 @@ def run_audit(api_key: str, model: str) -> None:
                 return
             
             engine = LocalRAGAuditEngine(
-                model_name=ss.get("gemini_model_name", "gemini-1.5-flash"),
+                model_name=ss.get("gemini_model_name", GEMINI_MODELS[0]),
                 mode="gemini",
                 api_key=gemini_key,
                 embedding_provider="Cloud Gemini Embeddings"
@@ -600,7 +781,6 @@ def run_audit(api_key: str, model: str) -> None:
         st.warning(f"⚠️ Failed to initialize {mode}: {init_err}. Automatically falling back to Deterministic Base Engine (Zero-AI / Fast)...")
         engine = audit_engine.AuditEngine()
         mode = "Deterministic Base Engine (Zero-AI / Fast)"
-        ss.engine_mode = "Deterministic Base Engine (Zero-AI / Fast)"
 
     if not engine:
         engine = audit_engine.AuditEngine()
@@ -612,18 +792,6 @@ def run_audit(api_key: str, model: str) -> None:
     error_console_placeholder = st.empty()
     placeholder.markdown(render_audit_terminal(0, "Pending Vendor Analysis...", 0.0), unsafe_allow_html=True)
     time.sleep(0.1)
-    if not ss.get("bid"):
-        with placeholder:
-            with st.spinner("🔍 Extracting rules from master bid document..."):
-                ss.bid = engine.parse_master_bid(ss.bid_text)
-
-    # Pause here and send user to rules review page before vendor analysis
-    if not ss.get("bid_confirmed", False):
-        ss.pipeline_stage = "rules_review"
-        save_state_to_disk()
-        st.rerun()
-        return
-
     names = list(ss.vendor_files.keys())
     results: List[VendorResult] = []
     cache_miss = False
@@ -653,7 +821,8 @@ def run_audit(api_key: str, model: str) -> None:
         try:
             import os
             import re
-            if os.path.exists("audit_engine.log"):
+            # The log is shared by all visitors, so the public demo does not show it.
+            if not PUBLIC_DEMO and os.path.exists("audit_engine.log"):
                 with open("audit_engine.log", "r", encoding="utf-8") as lf:
                     for line in lf:
                         lower_line = line.lower()
@@ -698,7 +867,7 @@ def run_audit(api_key: str, model: str) -> None:
 
     ss.results = results
     ss.processed = True
-    save_state_to_disk()
+    save_state()
 
 
 # ---------------------------------------------------------------------------
@@ -1060,7 +1229,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                 ss.vendor_errors = {k: {f: None for f in v} for k, v in ss.vendor_files.items()}
                 ss.results = None
                 ss.processed = False
-                save_state_to_disk()
+                save_state()
                 st.rerun()
 
         st.divider()
@@ -1151,7 +1320,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             ss.xai = []
                             ss.narrative = None
                             ss.audit_cache = {}
-                            save_state_to_disk()
+                            save_state()
                             st.rerun()
 
         st.markdown("""<style>
@@ -1209,21 +1378,16 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                         added = False
                         for f in bid_up:
                             if f.name not in ss.bid_files:
-                                text, err = read_uploaded_file(f, enable_ocr=True)
+                                text, err = read_and_log(f, "Tender")
                                 if text:
-                                    if not is_valid_bid_document(text):
+                                    if not rules_come_from_tender() and not is_valid_bid_document(text):
                                         st.error(f"'{f.name}' is not a valid BID document. Please enter a valid BID document.")
                                         continue
                                     ss.bid_files[f.name] = text
                                     added = True
-                                    try:
-                                        os.makedirs(".sentinel_cache_files", exist_ok=True)
-                                        cache_path = os.path.join(".sentinel_cache_files", f.name)
-                                        with open(cache_path, "wb") as fp:
-                                            fp.write(f.getvalue())
+                                    cache_path = save_upload(f)
+                                    if cache_path:
                                         ss.setdefault("bid_paths", {})[f.name] = cache_path
-                                    except Exception:
-                                        pass
                                 elif err:
                                     st.error(f"Could not read BID {f.name}: {err}")
                         if added:
@@ -1235,9 +1399,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             ss.bid_source = names[0] if len(names) == 1 else f"{len(names)} Documents"
                             ss.bid_file_id = current_ids
                             ss.processed = False
-                            from audit_engine import AuditEngine
-                            engine = AuditEngine()
-                            ss.bid = engine.parse_master_bid(ss.bid_text)
+                            ss.bid = None  # the rules page reads it with the chosen engine
                             ss.bid_confirmed = False
                             ss.pipeline_stage = "rules_review"
                             ss.results = None
@@ -1245,7 +1407,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             ss.narrative = None
                             ss.audit_cache = {}
                             ss.bid_uploader_key += 1
-                            save_state_to_disk()
+                            save_state()
                             st.rerun()
 
         st.divider()
@@ -1320,15 +1482,17 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
             st.markdown('<div class="add-vendor-marker"></div>', unsafe_allow_html=True)
             add = st.form_submit_button("Add / Update Vendor", use_container_width=True)
             
-        st.markdown("""
+        scan, local_folder_path = False, ""
+        if not PUBLIC_DEMO:
+            st.markdown("""
         <div style="font-size: 11px; color: var(--muted); font-weight: 700; text-transform: uppercase; margin-top: 10px; margin-bottom: 5px; text-align: center;">
             ⚡ OR SCAN LOCAL FOLDER (Auto-Group Vendors)
         </div>
         """, unsafe_allow_html=True)
-        with st.form("scan_local_folder", clear_on_submit=False):
-            local_folder_path = st.text_input("Folder path on your PC", placeholder="e.g. C:\\Users\\aloki\\Downloads\\iocl bid files")
-            st.markdown('<div class="scan-folder-marker"></div>', unsafe_allow_html=True)
-            scan = st.form_submit_button("Scan & Load All Vendors", use_container_width=True)
+            with st.form("scan_local_folder", clear_on_submit=False):
+                local_folder_path = st.text_input("Folder path on your PC", placeholder="e.g. C:\\Users\\aloki\\Downloads\\iocl bid files")
+                st.markdown('<div class="scan-folder-marker"></div>', unsafe_allow_html=True)
+                scan = st.form_submit_button("Scan & Load All Vendors", use_container_width=True)
             
         st.markdown("""<style>
         .element-container:has(.scan-folder-marker) + .element-container button,
@@ -1425,10 +1589,11 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                                             return fp.read()
                                             
                                 mock_f = MockUploadedFile(f_path, f_name)
-                                t, e = read_uploaded_file(mock_f, enable_ocr=True)
-                                return v_name, f_name, t, e, mtime, size, f_path
+                                stats = {}
+                                t, e = read_uploaded_file(mock_f, enable_ocr=True, stats=stats)
+                                return v_name, f_name, t, e, mtime, size, f_path, stats
                             except Exception as ex:
-                                return v_name, f_name, "", str(ex), mtime, size, f_path
+                                return v_name, f_name, "", str(ex), mtime, size, f_path, {"seconds": 0, "error": str(ex)}
 
                         # Run parallel parser only if needed
                         if tasks_count > 0:
@@ -1449,7 +1614,8 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                                     progress_bar.progress(display_idx / total_count)
                                     
                                     try:
-                                        res_v, res_f, t, e, res_mtime, res_size, res_path = future.result()
+                                        res_v, res_f, t, e, res_mtime, res_size, res_path, stats = future.result()
+                                        session_log().add("file", owner=res_v, name=res_f, **stats)
                                         
                                         if res_v not in ss.vendor_files:
                                             ss.vendor_files[res_v] = {}
@@ -1468,7 +1634,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             progress_bar.empty()
                             
                         ss.processed = False
-                        save_state_to_disk()
+                        save_state()
                         st.rerun()
 
         if ss.vendor_files:
@@ -1493,7 +1659,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                             ss.vendor_files.pop(name, None)
                             ss.vendor_errors.pop(name, None)
                             ss.processed = False
-                            save_state_to_disk()
+                            save_state()
                             st.rerun()
                 st.markdown("""<style>
                 .element-container:has(.view-ven-marker) + .element-container button,
@@ -1526,7 +1692,7 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
             with vendor_spinner_placeholder:
                 with custom_spinner(f"Extracting and classifying {len(vfiles)} uploaded document(s)...", theme="purple"):
                     for f in vfiles:
-                        t, e = read_uploaded_file(f, enable_ocr=True)
+                        t, e = read_and_log(f, vname.strip() or "Vendor")
                         
                         if vname.strip():
                             target_vendor = vname.strip()
@@ -1540,17 +1706,12 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                         ss.vendor_files[target_vendor][f.name] = t
                         ss.vendor_errors[target_vendor][f.name] = e
                         
-                        try:
-                            os.makedirs(".sentinel_cache_files", exist_ok=True)
-                            cache_path = os.path.join(".sentinel_cache_files", f.name)
-                            with open(cache_path, "wb") as fp:
-                                fp.write(f.getvalue())
+                        cache_path = save_upload(f)
+                        if cache_path:
                             ss.setdefault("vendor_paths", {}).setdefault(target_vendor, {})[f.name] = cache_path
-                        except Exception:
-                            pass
                             
             ss.processed = False
-            save_state_to_disk()
+            save_state()
             st.rerun()
 
         st.divider()
@@ -1601,12 +1762,26 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
         """, unsafe_allow_html=True)
         engine_mode = st.radio(
             "Audit Engine Mode",
-            ["Deterministic Base Engine (Zero-AI / Fast)", "Local Llama RAG (Ollama)", "Cloud RAG (Groq)", "Cloud RAG (Gemini)"],
+            [DETERMINISTIC_MODE] if PUBLIC_DEMO else
+            [DETERMINISTIC_MODE, "Local Llama RAG (Ollama)", "Cloud RAG (Groq)", "Cloud RAG (Gemini)"],
             index=0,
             key="engine_mode",
             help="Choose between the fast Zero-AI deterministic engine, local Ollama, Cloud Groq, or Cloud Gemini."
         )
+        if PUBLIC_DEMO:
+            st.caption("Public demo: the AI modes are switched off here. Nothing you upload is saved, "
+                       "but please don't upload confidential documents.")
+        if engine_mode != DETERMINISTIC_MODE:
+            st.radio("Where the rules come from", [RULES_FROM_TENDER, RULES_BUILT_IN], key="rules_from",
+                     help="The first works for any kind of tender. The second uses rules written into the app "
+                          "for IT hardware tenders, and asks the AI only about what they could not settle.")
+        elif not database.is_configured():
+            st.caption("⚠️ No database connected. Audits are kept for this browser session only, "
+                       "and the AI modes work only with rules from this tender.")
         if engine_mode == "Local Llama RAG (Ollama)":
+            st.caption("Documents stay on this computer. The app never switches to a cloud model by itself in this mode."
+                       if rules_come_from_tender() else
+                       "If Ollama is not running and a Groq key is set, this older mode switches to Groq.")
             st.text_input(
                 "Ollama API Endpoint",
                 value="http://localhost:11434",
@@ -1627,6 +1802,16 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                 "deepseek-r1:7b",       # DeepSeek R1 7B
                 "phi3:mini",            # Microsoft Phi-3 Mini (very lightweight)
             ]
+            installed = ai_client.ollama_models(ss.get("ollama_url", "http://localhost:11434"), timeout=0.5)
+            if installed is None:
+                st.warning("Ollama is not running at this address. Start the Ollama app, then reload this page.")
+            elif not installed:
+                st.warning("Ollama is running, but no model is installed yet. In a terminal, run: ollama pull qwen2.5:7b")
+            else:
+                st.success(f"Ollama is running with {len(installed)} model(s) installed.")
+                ollama_models = installed
+                if ss.get("ollama_model_name") not in installed:
+                    ss.ollama_model_name = installed[0]
             current_model = ss.get("ollama_model_name", "qwen2.5:7b")
             if current_model not in ollama_models:
                 ollama_models.insert(0, current_model)  # Keep any custom model at top
@@ -1663,21 +1848,17 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
                              )
                             with urllib.request.urlopen(req, timeout=10) as r:
                                 data = json.loads(r.read().decode())
-                                models = [m["id"] for m in data.get("data", []) if "llama" in m["id"] or "qwen" in m["id"]]
+                                models = [m["id"] for m in data.get("data", []) if m["id"] in GROQ_MODELS]
                                 st.success(f"✅ Connection successful! Models: {', '.join(models[:3])}")
                         except Exception as e:
                             st.error(f"❌ Connection failed: {e}")
   
             st.selectbox(
                 "Groq Model Name",
-                [
-                    "llama-3.3-70b-versatile",
-                    "llama3-8b-8192",
-                    "llama3-70b-8192",
-                ],
+                GROQ_MODELS,
                 index=0,
                 key="groq_model_name",
-                help="llama-3.3-70b-versatile gives the most accurate results."
+                help="The larger model (120b) is more accurate; the smaller one is faster."
             )
             emb_provider = st.selectbox(
                 "Embedding Provider",
@@ -1704,17 +1885,10 @@ margin-bottom: 24px; position: relative; overflow: hidden; display: flex; flex-d
             )
             st.selectbox(
                 "Gemini Model Name",
-                [
-                    "gemini-2.5-flash",
-                    "gemini-2.5-pro",
-                    "gemini-2.0-flash",
-                    "gemini-1.5-flash",
-                    "gemini-1.5-pro",
-                    "gemini-2.0-flash-thinking-exp",
-                ],
+                GEMINI_MODELS,
                 index=0,
                 key="gemini_model_name",
-                help="gemini-1.5-flash is extremely fast; gemini-1.5-pro is recommended for higher reasoning quality."
+                help="The flash-lite model is the fastest; the flash models reason better."
             )
         api_key = ""
         model = ""
@@ -2554,15 +2728,17 @@ def render_kpis(results: List[VendorResult]) -> None:
     total = len(results)
     responsive = [r for r in results if not r.disqualified]
     dq = total - len(responsive)
+    review = sum(r.status == STATUS_REVIEW for r in responsive)
+    review_kpi = f'<div class="kpi amber"><div class="v">{review}</div><div class="l">Needs Review</div></div>\n' if review else ""
     top = max((r.score for r in results), default=0.0)
     avg = round(sum(r.score for r in responsive) / len(responsive), 1) if responsive else 0.0
     st.markdown(f"""
 <div class="kpis">
 <div class="kpi blue"><div class="v">{total}</div><div class="l">Vendors Audited</div></div>
-<div class="kpi green"><div class="v">{len(responsive)}</div><div class="l">Responsive</div></div>
-<div class="kpi red"><div class="v">{dq}</div><div class="l">Disqualified</div></div>
+<div class="kpi green"><div class="v">{len(responsive) - review}</div><div class="l">Responsive</div></div>
+{review_kpi}<div class="kpi red"><div class="v">{dq}</div><div class="l">Disqualified</div></div>
 <div class="kpi white"><div class="v">{top:g}%</div><div class="l">Top Score</div></div>
-<div class="kpi amber"><div class="v">{avg:g}%</div><div class="l">Avg (Responsive)</div></div>
+<div class="kpi amber"><div class="v">{avg:g}%</div><div class="l">Avg (Not Disqualified)</div></div>
 </div>
     """, unsafe_allow_html=True)
 
@@ -2578,6 +2754,7 @@ def render_leaderboard(results: List[VendorResult]) -> None:
         return f'<div class="rank-badge rank-other">#{rank}</div>'
 
     rows = []
+    has_maf = any(r.maf for r in results)  # only the built-in rules treat this letter in a special way
     maf_req = "Manufacturer's Authorization Form (MAF)" in (st.session_state.bid.get("mandatory_docs", []) if st.session_state.bid else [])
     for r in ordered:
         rank_html = get_rank_html(r.rank)
@@ -2590,8 +2767,7 @@ def render_leaderboard(results: List[VendorResult]) -> None:
           <td>{rank_html}</td>
           <td><div class="vname">{html.escape(r.name)}</div>
               <div class="vmeta">{nfiles} document(s) submitted</div></td>
-          <td>{status_pill(r.status)}</td>
-          <td>{maf_pill(r.maf.status if r.maf else MAF_MISSING, maf_req)}</td>
+          <td>{status_pill(r.status)}</td>{f"<td>{maf_pill(r.maf.status if r.maf else MAF_MISSING, maf_req)}</td>" if has_maf else ""}
           <td><div class="scorewrap"><div class="{bar_cls}"><span style="width:{width}%"></span></div>
               <span class="scoreval">{r.score:g}%</span></div></td>
           <td style="color:var(--muted);font-size:12.5px;max-width:280px;white-space:pre-wrap;line-height:1.5;">{html.escape(r.summary)}</td>
@@ -2599,7 +2775,7 @@ def render_leaderboard(results: List[VendorResult]) -> None:
     st.markdown(f"""
     <div style="overflow-x: auto; max-width: 100vw; width: 100%;">
     <table class="lb">
-      <thead><tr><th>Rank</th><th>Vendor</th><th>Status</th><th>MAF</th>
+      <thead><tr><th>Rank</th><th>Vendor</th><th>Status</th>{"<th>MAF</th>" if has_maf else ""}
         <th>Compliance Score</th><th>Key Takeaway</th></tr></thead>
       <tbody>{''.join(rows)}</tbody>
     </table>
@@ -2649,6 +2825,9 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
             elif status == "Non-Compliant":
                 val_text = "Non-Compliant"
                 cls = "cell-bad"
+            elif status == "Needs Review":
+                val_text = "Needs Review"
+                cls = "cell-na"
             else:
                 val_text = "Missing"
                 cls = "cell-bad"
@@ -2679,9 +2858,14 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
         # Technical Specs
         failed_specs = [s.param for s in r.mandatory_specs if s.status == "fail"]
         if failed_specs:
-            tech_specs_text = "Rejected"
+            tech_specs_text = "Not met"
             tech_specs_details = f"<br><span style='font-size:10px; color:#F87171;'>Fails: {', '.join(failed_specs)}</span>"
             tech_specs_cls = "cell-bad font-bold"
+        elif r.status == STATUS_REVIEW and any(s.status == "lacking" for s in r.mandatory_specs):
+            unknown = sum(s.status == "lacking" for s in r.mandatory_specs)
+            tech_specs_text = f"{unknown} of {len(r.mandatory_specs)} to check"
+            tech_specs_details = ""
+            tech_specs_cls = "cell-na font-bold"
         else:
             tech_specs_text = "Compliant"
             tech_specs_details = ""
@@ -2695,9 +2879,19 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
             rejection_reasons = [v.title for v in r.violations]
             tq_details = f"<div style='font-size:11px; margin-top:6px; color:#F87171; line-height:1.4; text-align: left;'>• " + "<br>• ".join([html.escape(r) for r in rejection_reasons]) + "</div>"
         else:
-            tq_rec = "Responsive"
-            tq_cls = "tq-ok"
+            tq_rec = r.status
+            tq_cls = "tq-review" if r.status == STATUS_REVIEW else "tq-ok"
             tq_details = ""
+        open_points = [v for v in r.review_flags if not v.routine]
+        if open_points:
+            lines = [html.escape(v.title) for v in open_points[:4]]
+            if len(open_points) > 4:
+                lines.append(f"and {len(open_points) - 4} more")
+            tq_details += ("<div style='font-size:11px; margin-top:6px; color:#F59E0B; line-height:1.4; text-align: left;'>"
+                           f"To review: {len(open_points)}<br>• " + "<br>• ".join(lines) + "</div>")
+        if len(r.review_flags) > len(open_points):
+            tq_details += ("<div style='font-size:11px; margin-top:6px; color:var(--muted); text-align: left;'>"
+                           f"Routine checks: {len(r.review_flags) - len(open_points)}</div>")
             
         row_cells.append(f"""
           <td style="text-align: left;">
@@ -2781,6 +2975,11 @@ def render_comparative_statement(results: List[VendorResult]) -> None:
         border: 1px solid rgba(16, 185, 129, 0.4) !important;
         box-shadow: 0 0 12px rgba(16, 185, 129, 0.15) !important;
     }}
+    .tq-review {{
+        background: rgba(245, 158, 11, 0.12);
+        border: 1px solid rgba(245, 158, 11, 0.4);
+        color: #F59E0B;
+    }}
     .tq-bad {{
         background: rgba(239, 68, 68, 0.15) !important;
         color: #F87171 !important;
@@ -2845,6 +3044,8 @@ def render_document_checklist(r: VendorResult) -> str:
             badge = '<span class="chip match" style="font-weight: 700;">Compliant</span>'
         elif status == "Non-Compliant":
             badge = '<span class="chip fail" style="font-weight: 700; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); color: #F87171;">Non-Compliant</span>'
+        elif status == "Needs Review":
+            badge = '<span class="chip req" style="font-weight: 700;">Needs Review</span>'
         else:
             badge = '<span class="chip fail" style="font-weight: 700;">Missing</span>'
             
@@ -2928,7 +3129,9 @@ def render_pqc(r: VendorResult) -> str:
             visual_url = f'?page=audit&view_visual_file={urllib.parse.quote(p.file)}&view_visual_page={p.page}&vendor={urllib.parse.quote(r.name)}'
             pdf_icon = f'<a href="{visual_url}" target="_self" style="text-decoration: none;" title="View visual PDF page">{pdf_svg}</a>'
             clean_prov = re.sub(r'\s*\(Pg \d+\)', '', p.provided)
-            chip = f'<a href="{link_url}" target="_self" style="color: inherit; text-decoration: none;"><span class="chip match" style="cursor: pointer; border: 1px solid rgba(233, 240, 86, 0.45); background: rgba(233, 240, 86, 0.1) !important; color: #E9F056 !important; font-weight: 700;">{html.escape(clean_prov)} <span style="font-size: 10px; opacity: 0.85; margin-left: 2px;">Pg {p.page}</span></span></a>{pdf_icon}'
+            look = ('class="chip match" style="cursor: pointer; border: 1px solid rgba(233, 240, 86, 0.45); background: rgba(233, 240, 86, 0.1) !important; color: #E9F056 !important; font-weight: 700;"'
+                    if p.passed else 'class="chip fail" style="cursor: pointer; font-weight: 700;"')
+            chip = f'<a href="{link_url}" target="_self" style="color: inherit; text-decoration: none;"><span {look}>{html.escape(clean_prov)} <span style="font-size: 10px; opacity: 0.85; margin-left: 2px;">Pg {p.page}</span></span></a>{pdf_icon}'
         else:
             chip = (f'<span class="chip match">{html.escape(p.provided)}</span>' if p.passed
                     else f'<span class="chip fail">{html.escape(p.provided)} ✕</span>')
@@ -3023,12 +3226,31 @@ def render_violations(r: VendorResult) -> str:
     return out
 
 
+def render_review_flags(r: VendorResult) -> str:
+    if not r.review_flags:
+        return ""
+    svg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>'
+    out = (f'<div class="sh-box sh-amber">{svg}<span class="title">Flagged for Human Review</span><span class="line"></span></div>'
+           '<div style="font-size: 13px; color: var(--muted); margin-bottom: 10px;">'
+           'These points did not affect the verdict. Check each one against the tender.</div>')
+    for v in r.review_flags:
+        out += f"""
+        <div class="viol" style="background: rgba(245,158,11,0.08); border-color: rgba(245,158,11,0.35);">
+          <div class="vt" style="color: #F59E0B;">{html.escape(str(v.title))}{" (routine check)" if v.routine else ""}</div>
+          <div class="row"><span class="k">Rule:</span> {html.escape(str(v.requirement))}</div>
+          <div class="row"><span class="k">Finding:</span> {html.escape(str(v.finding))}</div>
+        </div>"""
+    return out
+
+
 def render_drawers(results: List[VendorResult]) -> None:
     ordered = sorted(results, key=lambda r: (r.disqualified, -(r.score)))
     
     html_blocks = []
     for r in ordered:
-        if not r.disqualified:
+        if r.status == STATUS_REVIEW:
+            icon_svg = '<span style="color: #F59E0B; margin-right:14px; font-weight:800;">?</span>'
+        elif not r.disqualified:
             icon_svg = '<svg style="filter: drop-shadow(0 0 6px rgba(52,211,153,0.8)); color: #34D399; margin-right:12px; vertical-align: -3px;" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>'
         else:
             icon_svg = '<svg style="filter: drop-shadow(0 0 6px rgba(248,113,113,0.8)); color: #F87171; margin-right:12px; vertical-align: -3px;" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>'
@@ -3038,11 +3260,12 @@ def render_drawers(results: List[VendorResult]) -> None:
         inner_html = (
             render_inventory(r) +
             render_document_checklist(r) +
-            render_maf(r) +
+            (render_maf(r) if r.maf else "") +
             render_pqc(r) +
             render_matrix(r) +
             render_deviations(r) +
-            render_violations(r)
+            render_violations(r) +
+            render_review_flags(r)
         )
         
         html_blocks.append(f"""<details class="glass-panel" style="margin-bottom: 16px;">
@@ -3088,8 +3311,8 @@ def render_bid_map() -> None:
     html1 = render_map_sec("Pre-Qualification Criteria", bid["pqc"], is_pqc=True)
     html1 += render_map_sec("Mandatory Documents", bid["mandatory_docs"])
     
-    html2 = render_map_sec("Mandatory Technical Specs (70%)", bid["mandatory_specs"])
-    html2 += render_map_sec("Preferred Specs (30%)", bid["preferred_specs"])
+    html2 = render_map_sec("Mandatory Technical Specs" + ("" if "rules" in bid else " (70%)"), bid["mandatory_specs"])
+    html2 += render_map_sec("Preferred" if "rules" in bid else "Preferred Specs (30%)", bid["preferred_specs"])
 
     html3 = render_map_sec("General Tender & Commercial Info", bid.get("general_info", []))
     
@@ -3286,14 +3509,118 @@ def _find_page_and_evidence_for_keyword(evidence: Optional[str], keyword: str, b
     return 1, default_ev
 
 
+def render_ai_rules_page() -> None:
+    """The rules that the AI read from the tender, in a table that a person corrects and confirms."""
+    ss = st.session_state
+    bid = ss.bid
+    rules = bid["rules"]
+    doubtful = [r["name"] for r in rules if r["unsure"]]
+    eyebrow("01", "Rules Read From This Tender")
+    st.markdown(f"**{len(rules)} rules**, read by `{bid['read_by']}`. The app added none of its own. "
+                "Correct them here before the vendors are checked, because a vendor is judged by exactly this list. "
+                "Only a rule ticked under **Rejects the bid** can disqualify a vendor.")
+    if not rules:
+        st.warning("The AI found no requirements in this document. Check that it is the tender, and that its text could be read (see the run log).")
+    if doubtful:
+        st.warning("Check these first. The AI may have misread them, the tender leaves the decision to the buyer, or they may not apply to a bid: " + "; ".join(doubtful[:15]))
+    if bid.get("pages_without_rules"):
+        st.info("The AI found no requirement on these pages of the tender, so look at them once yourself: "
+                + ", ".join(map(str, bid["pages_without_rules"])))
+    tender_id = st.text_input("Tender number", value=bid["tender_id"], key="rr_tender_id")
+    rows = st.data_editor(
+        [{"#": i, "Rule": r["name"], "What the tender asks": r["asks"], "Type": r["type"], "Must have": r["must"],
+          "Rejects the bid": r["reject"], "Why it rejects": r["reject_quote"], "Only if": r["only_if"], "Page": r["page"], "The tender's own words": r["quote"]}
+         for i, r in enumerate(rules, start=1)],
+        key="rr_table", num_rows="dynamic", use_container_width=True, hide_index=True, height=min(520, 36 * len(rules) + 75),
+        disabled=["#", "Why it rejects", "Only if", "Page", "The tender's own words"],
+        column_config={"Type": st.column_config.SelectboxColumn(options=tender_ai.RULE_TYPES, default=tender_ai.ELIGIBILITY),
+                       "Must have": st.column_config.CheckboxColumn(default=True),
+                       "Rejects the bid": st.column_config.CheckboxColumn(default=False),
+                       "What the tender asks": st.column_config.TextColumn(width="large"),
+                       "The tender's own words": st.column_config.TextColumn(width="large")})
+    if bid["general_info"]:
+        with st.expander("Other facts of this tender"):
+            st.table([{"Fact": n["label"], "Value": n["required_value"]} for n in bid["general_info"]])
+    back, again, confirm = st.columns([2, 3, 3])
+    if back.button("← Back to Upload", key="rr_back", use_container_width=True):
+        ss.pipeline_stage = "upload"
+        save_state()
+        st.rerun()
+    if again.button("Read the rules again", key="read_rules_with_ai", use_container_width=True,
+                    help="Uses the engine and the model that are chosen in the sidebar now."):
+        if read_tender_rules():
+            st.rerun()
+    if confirm.button("✅ Confirm Rules & Start Vendor Analysis →", key="rr_confirm", type="primary", use_container_width=True):
+        ss.bid = tender_ai.bid_from_rules(tender_ai.edited_rules(rows, rules), tender_id, bid["general_info"],
+                                          bid["raw"], bid["read_by"])
+        for k in [k for k in ss if str(k).startswith("rr_")]:
+            del ss[k]
+        ss.bid_confirmed = True
+        ss.pipeline_stage = "audit"
+        save_state()
+        st.rerun()
+    render_run_log()
+
+
+def render_run_log() -> None:
+    """How each file was read, and every request to a model, with times."""
+    log = session_log()
+    files, requests = run_log.file_rows(log.events), run_log.ai_rows(log.events)
+    eyebrow("06", "Run Log")
+    engines = [name for name, there in (("Tesseract", audit_engine.HAS_PYTESSERACT), ("EasyOCR", audit_engine.HAS_EASYOCR)) if there]
+    if engines:
+        st.caption(f"OCR for scanned pages: {' and '.join(engines)} installed. It runs only on pages that have no text of their own.")
+    else:
+        st.warning("No OCR engine is installed, so scanned pages cannot be read. Install Tesseract, then restart the app.")
+    if not log.events:
+        st.caption("Nothing yet. Files and AI requests appear here as they happen.")
+        return
+    scanned, reading = sum(f["Scanned pages"] for f in files), sum(f["Total seconds"] for f in files)
+    models = sorted({r["Model"] for r in requests})
+    a, b, c, d = st.columns(4)
+    a.metric("Files read", len(files))
+    a.caption(f"{sum(f['Pages'] for f in files)} pages")
+    b.metric("Scanned pages read by OCR", f"{sum(f['OCR could read'] for f in files)} of {scanned}")
+    c.metric("OCR time", f"{sum(f['OCR seconds'] for f in files):.0f} s")
+    c.caption(f"of {reading:.0f} s reading, all files added up. A folder is read four files at a time, so the wait is shorter.")
+    d.metric("AI requests", len(requests))
+    d.caption(", ".join(models) or "no AI used")
+    by_file, by_request, everything = st.tabs(["Files and OCR", "AI models", "Full log"])
+    with by_file:
+        if files:
+            st.dataframe(files, use_container_width=True, hide_index=True)
+            st.download_button("Download as CSV", run_log.as_csv(files), "files-and-ocr.csv", "text/csv", key="log_files_csv")
+    with by_request:
+        if requests:
+            st.dataframe(requests, use_container_width=True, hide_index=True)
+            st.download_button("Download as CSV", run_log.as_csv(requests), "ai-requests.csv", "text/csv", key="log_ai_csv")
+        else:
+            st.caption("No AI model has been used.")
+    with everything:
+        text = run_log.as_text(log.events)
+        with st.container(height=360):
+            st.code(text, language=None)
+        st.download_button("Download the log", text, "run-log.txt", "text/plain", key="log_txt")
+
+
 def render_rules_review_page() -> None:
     """Renders the AI Tender Rules Verification Console and editable requirements tabs."""
     ss = st.session_state
     if not ss.get("bid") and ss.get("bid_text"):
-        from audit_engine import AuditEngine
-        engine = AuditEngine()
-        ss.bid = engine.parse_master_bid(ss.get("bid_text", ""))
-        save_state_to_disk()
+        if read_tender_rules():
+            st.rerun()
+        if st.button("Try again", key="read_rules_again"):
+            st.rerun()
+        render_run_log()
+        return
+    if ss.get("bid") and "rules" in ss.bid:
+        render_ai_rules_page()
+        return
+    if ss.get("bid") and rules_come_from_tender():
+        st.info("These rules were read with the rules built into the app.")
+        if st.button("Read the rules from this tender with AI", key="read_rules_with_ai", type="primary"):
+            if read_tender_rules():
+                st.rerun()
 
     bid = ss.get("bid", {})
     if not bid:
@@ -3406,11 +3733,15 @@ def render_rules_review_page() -> None:
     """, unsafe_allow_html=True)
 
     # ── Console Top bar Stats (Matching Screenshot Top Block) ───────────────
-    engine_model = ss.get("ollama_model_name", "qwen2.5:7b")
-    if ss.get("engine_mode") == "Cloud RAG (Gemini)":
-        engine_model = ss.get("gemini_model_name", "gemini-flash-latest")
-    elif ss.get("engine_mode") == "Cloud RAG (Groq)":
-        engine_model = ss.get("groq_model_name", "llama-3.3-70b-versatile")
+    engine_mode = ss.get("engine_mode", DETERMINISTIC_MODE)
+    if engine_mode == "Cloud RAG (Gemini)":
+        engine_label = f"🤖 AI Mode ({ss.get('gemini_model_name', GEMINI_MODELS[0])})"
+    elif engine_mode == "Cloud RAG (Groq)":
+        engine_label = f"🤖 AI Mode ({ss.get('groq_model_name', GROQ_MODELS[0])})"
+    elif engine_mode == "Local Llama RAG (Ollama)":
+        engine_label = f"🤖 AI Mode ({ss.get('ollama_model_name', 'qwen2.5:7b')})"
+    else:
+        engine_label = "📐 Deterministic (no AI)"
 
     st.markdown(f"""
     <div style="background: linear-gradient(135deg, rgba(233,240,86,0.06) 0%, rgba(233,240,86,0.02) 100%);
@@ -3435,7 +3766,7 @@ def render_rules_review_page() -> None:
             </div>
             <div>
                 <div style="font-size:10px; color:rgba(199,211,234,0.5); font-weight:700; text-transform:uppercase;">Analysis Engine</div>
-                <div style="font-size:13px; font-weight:800; color:#38BDF8; font-family:monospace; margin-top:4px;">🤖 AI Mode ({engine_model})</div>
+                <div style="font-size:13px; font-weight:800; color:#38BDF8; font-family:monospace; margin-top:4px;">{engine_label}</div>
             </div>
         </div>
     </div>
@@ -3444,6 +3775,12 @@ def render_rules_review_page() -> None:
     # ── Initialize State Lists ──────────────────────────────────────────────
     pqc_list = bid.get("pqc", [])
     ss.setdefault("rr_pqc", [dict(p) for p in pqc_list])
+    # The form keeps its own copy of the rules, so it has to start again when another tender is loaded.
+    if ss.get("rr_for_tender") != ss.bid_text:
+        for k in [k for k in ss if str(k).startswith("rr_")]:
+            del ss[k]
+        ss.rr_for_tender = ss.bid_text
+
     if "rr_pqc_init" not in ss:
         ss.rr_pqc = [dict(p) for p in pqc_list]
         ss.rr_pqc_init = True
@@ -3738,7 +4075,7 @@ def render_rules_review_page() -> None:
             for k in ["rr_pqc_init", "rr_docs_init", "rr_mspecs_init", "rr_pspecs_init",
                       "rr_pqc", "rr_docs", "rr_mspecs", "rr_pspecs"]:
                 ss.pop(k, None)
-            save_state_to_disk()
+            save_state()
             st.rerun()
 
     with col_confirm:
@@ -3754,7 +4091,7 @@ def render_rules_review_page() -> None:
             # clear init flags
             for k in ["rr_pqc_init", "rr_docs_init", "rr_mspecs_init", "rr_pspecs_init"]:
                 ss.pop(k, None)
-            save_state_to_disk()
+            save_state()
             st.rerun()
 
 
@@ -3989,6 +4326,8 @@ def main() -> None:
 
     if not ss.processed or not ss.results:
         render_empty()
+        if ss.get("log_events"):
+            render_run_log()
         return
 
     c1, c2, c3 = st.columns([6.2, 2.3, 1.5])
@@ -3998,7 +4337,7 @@ def main() -> None:
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
         if st.button("🛡️ Rules Console", use_container_width=True, help="Open the interactive AI Tender Rules Understanding Console"):
             ss.pipeline_stage = "rules_review"
-            save_state_to_disk()
+            save_state()
             st.rerun()
     with c3:
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
@@ -4019,6 +4358,8 @@ def main() -> None:
 
     eyebrow("05", "Vendor Audit Deep-Dive")
     render_drawers(ss.results)
+
+    render_run_log()
 
     # 10. Inject spotlight cursor tracking script
     components.html("""

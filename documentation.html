@@ -419,7 +419,7 @@ score          = mandatory_part + preferred_part   <span class="c"># disqualifie
 
     <h2 id="faq"><span class="num">08</span>FAQ</h2>
     <h3>How secure is my tender data?</h3>
-    <p>Completely secure. The application runs 100% locally and processes all documents in-memory on your local machine. No external APIs (such as Anthropic Claude) are called, meaning your data never leaves your environment.</p>
+    <p>In the deterministic mode, documents are processed on the machine running the app and no external APIs are called. Extracted text and results are saved in the PostgreSQL database you configure, so they stay with you if that database is local. The Cloud RAG modes send document text to the provider you choose (Groq or Google Gemini).</p>
     <h3>Why was a vendor with strong specs still disqualified?</h3>
     <p>Eligibility comes before merit. A missing mandatory document, a failed pre-qualification, or a
     missing/invalid MAF disqualifies regardless of how good the technical bid is. The disqualification log

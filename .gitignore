@@ -15,6 +15,7 @@ audit_engine.log
 # Environment variables and API keys
 .env
 .env.*
+!.env.example
 *.env
 .streamlit/secrets.toml
 secrets.toml

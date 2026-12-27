@@ -6,7 +6,7 @@ We have successfully completed all the proposed enhancements to the RAG pipeline
 
 ### 1. Vector Embedding Caching (`CachedEmbeddings`)
 *   **File:** [rag_engine.py](file:///c:/Users/aloki/Desktop/Argus-Bid-AI-Tender-Audit-Compliance/rag_engine.py)
-*   **Implementation:** Created a custom `CachedEmbeddings` class that implements LangChain's `Embeddings` interface. It hashes each chunk of text (salted with the embedding model's name) and persists vectors to `.embeddings_cache.pkl`.
+*   **Implementation:** Created a custom `CachedEmbeddings` class that implements LangChain's `Embeddings` interface. It hashes each chunk of text (salted with the embedding model's name) and persists vectors to the `embedding_cache` table in PostgreSQL (originally a `.embeddings_cache.pkl` file).
 *   **Result:** Vector DB ingestion is now instantaneous on duplicate or modified runs. Saves significant API cost and time.
 
 ### 2. LLM Routing & Failover (`RoutingChatModel`)
@@ -26,7 +26,7 @@ We have successfully completed all the proposed enhancements to the RAG pipeline
 
 ### 5. Token-Aware Context Compression
 *   **File:** [rag_engine.py](file:///c:/Users/aloki/Desktop/Argus-Bid-AI-Tender-Audit-Compliance/rag_engine.py)
-*   **Implementation:** Refactored `_build_context_from_docs` to count tokens dynamically (using character-to-token approximation). Chunks are packed up to a strict limit of 6,000 tokens. Long texts are dynamically compressed at the sentence level by filtering out filler sentences that don't match keywords.
+*   **Implementation:** Refactored `_build_context_from_docs` to count tokens dynamically (using character-to-token approximation). Chunks are packed up to a strict limit of 6,000 tokens; each check then hard-caps the context at 15,000 characters (16,000 for technical specs). Long texts are dynamically compressed at the sentence level by filtering out filler sentences that don't match keywords.
 *   **Result:** Avoids payload size crashes (HTTP 413) and guarantees high information density in the context window.
 
 ---

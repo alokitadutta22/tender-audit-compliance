@@ -9,3 +9,6 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.4
+      # PostgreSQL connection string (needs pgvector). Set it in the Render dashboard.
+      - key: DATABASE_URL
+        sync: false
