@@ -910,6 +910,8 @@ class TenderAI(AuditEngine):
             elif rule["type"] == SPECIFICATION and f.result == NOT_FOUND:
                 unanswered.append(rule["name"])
             else:
+                # Bids seldom say that the bidder is not insolvent or sent one bid only, so silence on it is no finding.
+                silent = rule["reject"] and f.result == NOT_FOUND and f.answered and not missing and not re.search(r"\d", rule["asks"])
                 if rule["reject"] and f.result == FAILS:
                     finding += ". The tender rejects such a bid. Please read the page and decide"
                 elif rule["reject"] and f.result == NOT_FOUND and not f.answered:
@@ -918,7 +920,8 @@ class TenderAI(AuditEngine):
                     finding += ". Not disqualified, because the papers do not show that the bidder breaks this rule"
                 elif rule["reject"] and missing:
                     finding += f". Not disqualified, because these could not be read: {', '.join(unread[:5])}"
-                result.review_flags.append(Violation(rule["name"], f"{rule['asks']} (tender, page {rule['page']})", finding))
+                result.review_flags.append(Violation(rule["name"], f"{rule['asks']} (tender, page {rule['page']})", finding,
+                                                     routine=silent))
         if unanswered:
             result.review_flags.append(Violation(
                 f"{len(unanswered)} specifications have no readable answer", "Each specification needs the bidder's answer",

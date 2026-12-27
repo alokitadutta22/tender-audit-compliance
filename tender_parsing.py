@@ -203,7 +203,7 @@ class SpecTableReader:
         starts = [m.end() for m in PAGE_MARKER.finditer(self.text)] or [0]
         pages = [(start, re.split(r"--- (?:PAGE|FILE)", self.text[start:end])[0])
                  for start, end in zip(starts, starts[1:] + [len(self.text)])]
-        return [(start, page) for start, page in pages if re.search(r"^\W*(?:\w+\W+){0,3}specifications?\W*$", page[:400], re.I | re.M)
+        return [(start, page) for start, page in pages if re.search(r"^\W*(?:\w+\W+){0,3}specifications?\W*$", page, re.I | re.M)
                 and not re.search(r"complian|tender|\bbid", page, re.I)]
 
     def _in_table(self, table: str, pattern: str, pos: int) -> bool:
